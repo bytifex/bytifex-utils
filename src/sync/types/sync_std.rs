@@ -34,7 +34,7 @@ impl<T> RwLock<T> {
 
     /// Panics if the lock is poisoned (a thread panicked while holding it for writing).
     pub fn into_inner(self) -> T {
-        self.0.into_inner().or_die_with_msg("mutex poisoned")
+        self.0.into_inner().or_die_with_msg("rwlock poisoned")
     }
 }
 

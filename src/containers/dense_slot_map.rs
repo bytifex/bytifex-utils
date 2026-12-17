@@ -237,13 +237,7 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
     /// Removes the live object in slot `index`, stored at `dense_index` in `values`, and
     /// returns it. The last object is moved into the freed position.
     fn remove_at(&mut self, index: usize, dense_index: usize) -> T {
-        let slot = &mut self.slots[index];
-        // a live slot's version is odd and at most MAX_REUSABLE_RELEASED_VERSION + 1, so this
-        // cannot overflow
-        slot.version += 1;
-        if slot.version <= MAX_REUSABLE_RELEASED_VERSION {
-            self.free_slots.push(Reverse(index));
-        }
+        self.free_slot(index);
 
         // the last object moves into the freed position: point its slot there
         let value = self.values.swap_remove(dense_index);
@@ -253,6 +247,18 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
         }
 
         value
+    }
+
+    /// Marks the live slot `index` as free and makes it reusable, or retires it if its version
+    /// passes [`MAX_REUSABLE_RELEASED_VERSION`]. Does not touch its object.
+    fn free_slot(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        // a live slot's version is odd and at most MAX_REUSABLE_RELEASED_VERSION + 1, so this
+        // cannot overflow
+        slot.version += 1;
+        if slot.version <= MAX_REUSABLE_RELEASED_VERSION {
+            self.free_slots.push(Reverse(index));
+        }
     }
 
     pub fn get(&self, index: IndexType) -> Option<&T> {
@@ -332,14 +338,15 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
         }
     }
 
-    /// Removes all objects and returns them as an iterator.
-    ///
-    /// The map starts over afterwards, with every slot version reset: an index from before the
-    /// drain can refer to an object inserted after it.
+    /// Removes all objects and returns them as an iterator. Indices from before the drain no
+    /// longer refer to an object, as after [`remove`](Self::remove).
     pub fn drain(&mut self) -> DenseSlotMapDrain<T> {
-        self.dense_to_slot.clear();
-        self.slots.clear();
-        self.free_slots.clear();
+        let mut dense_to_slot = std::mem::take(&mut self.dense_to_slot);
+        for index in dense_to_slot.drain(..) {
+            self.free_slot(index);
+        }
+        // keeps its allocation
+        self.dense_to_slot = dense_to_slot;
 
         DenseSlotMapDrain {
             inner_iterator: std::mem::take(&mut self.values).into_iter(),
@@ -959,10 +966,49 @@ mod tests {
 
         assert_eq!(map.len(), 1);
         assert_eq!(map.get(index).cloned(), Some("new item".to_string()));
+        // the slot is reused with a new version
         assert_eq!(
             index,
             DefaultDenseSlotMapIndex {
                 index: 0,
+                version: 3
+            }
+        );
+    }
+
+    #[test]
+    fn indices_from_before_drain_stay_stale() {
+        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+
+        let index0 = map.insert("item0".to_string());
+        let index1 = map.insert("item1".to_string());
+        drop(map.drain());
+
+        let new0 = map.insert("new0".to_string());
+        let new1 = map.insert("new1".to_string());
+        assert_eq!((new0.index, new1.index), (index0.index, index1.index));
+
+        assert_eq!(map.get(index0), None);
+        assert_eq!(map.get(index1), None);
+        assert_eq!(map.remove(index0), None);
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn drain_retires_slots_near_version_overflow() {
+        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let _index0 = map.insert("item0".to_string());
+
+        // slot 0 is live with the highest version that may still be freed for reuse
+        map.slots[0].version = MAX_REUSABLE_RELEASED_VERSION + 1;
+        drop(map.drain());
+
+        // freeing it would come too close to overflow: the slot is retired
+        let index = map.insert("fresh".to_string());
+        assert_eq!(
+            index,
+            DefaultDenseSlotMapIndex {
+                index: 1,
                 version: 1
             }
         );

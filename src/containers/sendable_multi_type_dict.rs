@@ -57,48 +57,27 @@ impl SendableMultiTypeDict {
         ItemType: Any + Send + Sync + 'static,
     {
         let type_id = TypeId::of::<ItemType>();
-
-        let result = self.insert_any(item, type_id);
-        if let Some(new_item) = result.new_item.downcast() {
-            if let Some(old_item) = result.old_item {
-                if let Some(old_item) = old_item.downcast() {
-                    SendableMultiTypeDictInsertResult {
-                        new_item,
-                        old_item: Some(old_item),
-                    }
-                } else {
-                    unreachable!();
-                }
-            } else {
-                SendableMultiTypeDictInsertResult {
-                    new_item,
-                    old_item: None,
-                }
-            }
-        } else {
-            unreachable!();
-        }
-    }
-
-    /// Stores `item` under `type_id` and returns it together with the item it replaced.
-    ///
-    /// `type_id` must be the `TypeId` of `item`'s type. Otherwise, for the type of `type_id`,
-    /// `get_item_ref` returns `None`, `remove` removes the item but returns `None`, and
-    /// `insert` and `get_or_insert_item_ref` panic.
-    pub fn insert_any(
-        &mut self,
-        item: impl Any + Send + Sync + 'static,
-        type_id: TypeId,
-    ) -> SendableMultiTypeDictInsertResult<dyn Any + Send + Sync + 'static> {
-        let new_item: SendableMultiTypeDictItem<dyn Any + Send + Sync + 'static> =
+        let item = Arc::new(item);
+        let stored_item: SendableMultiTypeDictItem<dyn Any + Send + Sync + 'static> =
             SendableMultiTypeDictItem {
                 type_id,
-                item: Arc::new(item),
+                item: item.clone(),
             };
 
-        let old_item = self.storage.lock().insert(type_id, new_item.clone());
+        let old_item = self
+            .storage
+            .lock()
+            .insert(type_id, stored_item)
+            .map(|old_item| match old_item.downcast() {
+                Some(old_item) => old_item,
+                // every item is stored under the `TypeId` of its own type
+                None => unreachable!(),
+            });
 
-        SendableMultiTypeDictInsertResult { new_item, old_item }
+        SendableMultiTypeDictInsertResult {
+            new_item: SendableMultiTypeDictItem { type_id, item },
+            old_item,
+        }
     }
 
     pub fn get_item_ref<ItemType>(&self) -> Option<SendableMultiTypeDictItem<ItemType>>
