@@ -75,8 +75,8 @@ fn main() {
         start.elapsed()
     });
 
-    // releases every object in random order, then fills the map again from the free slots
-    bench("release + create (per pair)", || {
+    // removes every object in random order, then inserts into the free slots again
+    bench("remove + insert (per pair)", || {
         let start = Instant::now();
         for &index in &indices {
             black_box(map.remove(index));
