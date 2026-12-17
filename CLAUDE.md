@@ -25,3 +25,8 @@ After each phase
 - No orphans: no unused dependencies, dead code, stale re-exports, unused features or tests for
   removed code. `cargo machete` or `cargo udeps` can confirm no dependency is left unused.
 - Stop and report before starting the next phase.
+
+## Renames
+
+- When renaming a concept, rename all related identifiers, types, fields, functions, variables,
+  files and docs consistently. Follow the consistent-rename skill.
