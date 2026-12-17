@@ -1,7 +1,12 @@
 #![allow(clippy::type_complexity)]
 
-use crate::sync::notify::Notify;
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    future::poll_fn,
+    mem,
+    sync::Arc,
+    task::{Poll, Waker},
+};
 
 use crate::containers::dense_slot_map::DenseSlotMap;
 
@@ -23,10 +28,19 @@ where
     }
 }
 
+/// The tasks waiting in [`Receiver::pop`] of one receiver.
+type Wakers = ArcMutex<Vec<Waker>>;
+
+fn wake_all(wakers: &Wakers) {
+    for waker in mem::take(&mut *wakers.lock()) {
+        waker.wake();
+    }
+}
+
 struct ReceiverQueue<T> {
     queue: ArcMutex<VecDeque<T>>,
     is_stopped: ArcMutex<bool>,
-    notify: Arc<Notify>,
+    wakers: Wakers,
 }
 
 impl<T> Clone for ReceiverQueue<T> {
@@ -34,21 +48,21 @@ impl<T> Clone for ReceiverQueue<T> {
         Self {
             queue: self.queue.clone(),
             is_stopped: self.is_stopped.clone(),
-            notify: self.notify.clone(),
+            wakers: self.wakers.clone(),
         }
     }
 }
 
 struct ReceiverSubscription<T> {
     deliver: Arc<dyn Fn(&T) + Send + Sync>,
-    notify: Arc<Notify>,
+    wakers: Wakers,
 }
 
 impl<T> Clone for ReceiverSubscription<T> {
     fn clone(&self) -> Self {
         Self {
             deliver: self.deliver.clone(),
-            notify: self.notify.clone(),
+            wakers: self.wakers.clone(),
         }
     }
 }
@@ -114,17 +128,19 @@ impl<T> ReceiverQueue<T> {
         Self {
             queue: arc_mutex_new(VecDeque::new()),
             is_stopped: arc_mutex_new(false),
-            notify: Arc::new(Notify::new()),
+            wakers: arc_mutex_new(Vec::new()),
         }
     }
 
     fn add_object_if_not_stopped(&self, object: T) {
         let mut queue_guard = self.queue.lock();
-        if !*self.is_stopped.lock() {
-            queue_guard.push_back(object);
-            self.notify.notify_waiters();
+        if *self.is_stopped.lock() {
+            return;
         }
+        queue_guard.push_back(object);
+        // unlocked before waking, because `Receiver::pop` locks the wakers before the queue
         drop(queue_guard);
+        wake_all(&self.wakers);
     }
 }
 
@@ -148,14 +164,14 @@ impl<T> ReceiverSubscriptionList<T> {
         let target_queue = ReceiverQueue::<TargetType>::new();
         let delivery_queue = target_queue.clone();
         let delivery_filter_map_fn = filter_map_fn.clone();
-        let notify = target_queue.notify.clone();
+        let wakers = target_queue.wakers.clone();
         let queue_id = self.subscriptions.lock().insert(ReceiverSubscription {
             deliver: Arc::new(move |object| {
                 if let Some(target) = delivery_filter_map_fn.filter_map(object) {
                     delivery_queue.add_object_if_not_stopped(target);
                 }
             }),
-            notify,
+            wakers,
         });
         Receiver {
             receiver_subscriptions: self.clone(),
@@ -187,7 +203,7 @@ impl<T> Drop for Sender<T> {
         drop(usage_counter);
 
         for subscription in self.receiver_subscriptions.subscriptions.lock().iter() {
-            subscription.notify.notify_waiters();
+            wake_all(&subscription.wakers);
         }
     }
 }
@@ -307,13 +323,22 @@ where
     }
 
     pub async fn pop(&self) -> Result<TargetType, SenderDropped> {
-        loop {
-            if let Some(object) = self.try_pop()? {
-                break Ok(object);
-            } else {
-                self.queue.notify.notified().await;
+        poll_fn(|context| {
+            // checking and registering while holding the wakers' lock, which a send or a sender
+            // drop takes after its change, means neither can slip in between unnoticed
+            let mut wakers = self.queue.wakers.lock();
+            match self.try_pop() {
+                Ok(Some(object)) => Poll::Ready(Ok(object)),
+                Err(sender_dropped) => Poll::Ready(Err(sender_dropped)),
+                Ok(None) => {
+                    if !wakers.iter().any(|waker| waker.will_wake(context.waker())) {
+                        wakers.push(context.waker().clone());
+                    }
+                    Poll::Pending
+                }
             }
-        }
+        })
+        .await
     }
 }
 
@@ -540,5 +565,67 @@ mod tests {
 
         assert_eq!(receiver2.try_pop(), Err(SenderDropped));
         assert_eq!(receiver2.pop().await, Err(SenderDropped));
+    }
+
+    /// Runs `future` to completion on the current thread, parking it while the future is pending.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        struct ThreadWaker(std::thread::Thread);
+
+        impl std::task::Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let waker = Arc::new(ThreadWaker(std::thread::current())).into();
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut context) {
+                std::task::Poll::Ready(output) => return output,
+                std::task::Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    /// Starts `receiver.pop()` on a new thread; its result arrives on the returned channel.
+    fn pop_on_another_thread(
+        receiver: Receiver<u32, u32>,
+    ) -> std::sync::mpsc::Receiver<Result<u32, SenderDropped>> {
+        let (result_sender, result_receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = result_sender.send(block_on(receiver.pop()));
+        });
+        result_receiver
+    }
+
+    // `pop` checks the queue and then waits; a send or sender drop from another thread must wake
+    // it whenever it happens. The window between the check and the wait is too short for these
+    // tests to hit reliably, so they only catch wakeups that are lost every time.
+    const RACE_ROUNDS: usize = 2000;
+
+    #[test]
+    fn pop_does_not_miss_a_send_from_another_thread() {
+        for _ in 0..RACE_ROUNDS {
+            let mut sender = Sender::<u32>::new();
+            let result = pop_on_another_thread(sender.create_receiver());
+
+            sender.send(7);
+            assert_eq!(result.recv_timeout(Duration::from_secs(1)), Ok(Ok(7)));
+        }
+    }
+
+    #[test]
+    fn pop_does_not_miss_a_sender_drop_from_another_thread() {
+        for _ in 0..RACE_ROUNDS {
+            let sender = Sender::<u32>::new();
+            let result = pop_on_another_thread(sender.create_receiver());
+
+            drop(sender);
+            assert_eq!(
+                result.recv_timeout(Duration::from_secs(1)),
+                Ok(Err(SenderDropped))
+            );
+        }
     }
 }
