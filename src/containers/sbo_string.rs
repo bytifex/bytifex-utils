@@ -94,7 +94,7 @@ impl<const N: usize> SboString<N> {
 
     /// Appends `string` to the end, spilling to the heap if the inline buffer is too small.
     pub fn push_str(&mut self, string: &str) {
-        self.bytes.extend(string.as_bytes());
+        self.bytes.extend_from_slice(string.as_bytes());
     }
 
     /// Removes the last `char` and returns it, or `None` if the string is empty.
@@ -153,7 +153,9 @@ impl<const N: usize> SboString<N> {
             "index (is {index}) should be <= len (is {}) and on a char boundary",
             self.len()
         );
-        drop(self.bytes.splice(index..index, string.bytes()));
+        // append, then rotate the inserted bytes into place
+        self.bytes.extend_from_slice(string.as_bytes());
+        self.bytes[index..].rotate_right(string.len());
     }
 
     /// Removes the `char` at byte position `index` and returns it.

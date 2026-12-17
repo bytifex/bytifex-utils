@@ -156,6 +156,30 @@ impl<T, const N: usize> SboVec<T, N> {
         }
     }
 
+    /// Appends clones of the elements of `values` to the end, spilling to the heap if the
+    /// inline buffer is too small.
+    ///
+    /// If a `clone` panics, the vector keeps the elements appended so far.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the new capacity overflows `usize` or exceeds `isize::MAX` bytes.
+    pub fn extend_from_slice(&mut self, values: &[T])
+    where
+        T: Clone,
+    {
+        self.reserve(values.len());
+        match &mut self.storage {
+            Storage::Inline { len, buf } => {
+                for (slot, value) in buf[*len..*len + values.len()].iter_mut().zip(values) {
+                    slot.write(value.clone());
+                    *len += 1;
+                }
+            }
+            Storage::Heap(vec) => vec.extend_from_slice(values),
+        }
+    }
+
     /// Removes the last element and returns it, or `None` if the vector is empty.
     pub fn pop(&mut self) -> Option<T> {
         match &mut self.storage {
@@ -1193,6 +1217,49 @@ mod tests {
 
         drop(vec);
         assert_eq!(drops.get(), 5);
+    }
+
+    #[test]
+    fn extend_from_slice_inline_and_spilled() {
+        let mut vec = SboVec::<String, 4>::new();
+        vec.extend_from_slice(&["a".to_string(), "b".to_string()]);
+        assert!(!vec.spilled());
+
+        vec.extend_from_slice(&["c".to_string(), "d".to_string()]);
+        assert!(!vec.spilled());
+        assert_eq!(vec.capacity(), 4);
+
+        vec.extend_from_slice(&[]);
+        assert!(!vec.spilled());
+
+        vec.extend_from_slice(&["e".to_string()]);
+        assert!(vec.spilled());
+        vec.extend_from_slice(&["f".to_string()]);
+        assert_eq!(vec, ["a", "b", "c", "d", "e", "f"]);
+    }
+
+    #[test]
+    fn extend_from_slice_clone_panic_keeps_the_appended_elements() {
+        let drops = Rc::new(Cell::new(0));
+        let mut sources = Vec::new();
+        for value in 0..3 {
+            sources.push(Tracked::new(value, &drops));
+        }
+        sources[2].panic_on_clone = true;
+        let mut vec = SboVec::<Tracked, 8>::new();
+        vec.push(Tracked::new(10, &drops));
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vec.extend_from_slice(&sources)
+        }));
+        assert!(result.is_err());
+        assert!(!vec.spilled());
+        assert_eq!(values(&vec), vec![10, 0, 1]);
+
+        drop(vec);
+        assert_eq!(drops.get(), 3);
+        drop(sources);
+        assert_eq!(drops.get(), 6);
     }
 
     #[test]
