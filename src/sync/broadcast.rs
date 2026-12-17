@@ -194,13 +194,12 @@ impl<T> ReceiverSubscriptionList<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        if !self.usage_counter.is_this_the_last() {
+        // releases the counter before waking, so woken receivers observe the drop; deciding
+        // "last" from the release itself means senders dropped at once can't all skip the wake
+        let usage_counter = std::mem::take(&mut self.usage_counter);
+        if !usage_counter.release() {
             return;
         }
-
-        // release the counter before notifying so woken receivers observe the drop.
-        let usage_counter = std::mem::take(&mut self.usage_counter);
-        drop(usage_counter);
 
         for subscription in self.receiver_subscriptions.subscriptions.lock().iter() {
             wake_all(&subscription.wakers);
@@ -622,6 +621,35 @@ mod tests {
             let result = pop_on_another_thread(sender.create_receiver());
 
             drop(sender);
+            assert_eq!(
+                result.recv_timeout(Duration::from_secs(1)),
+                Ok(Err(SenderDropped))
+            );
+        }
+    }
+
+    #[test]
+    fn pop_wakes_when_the_last_two_senders_are_dropped_at_once() {
+        for _ in 0..RACE_ROUNDS {
+            let sender = Sender::<u32>::new();
+            let result = pop_on_another_thread(sender.create_receiver());
+
+            // drops two clones on two threads at the same moment
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let droppers: Vec<_> = [sender.clone(), sender]
+                .into_iter()
+                .map(|sender| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        drop(sender);
+                    })
+                })
+                .collect();
+            for dropper in droppers {
+                dropper.join().unwrap();
+            }
+
             assert_eq!(
                 result.recv_timeout(Duration::from_secs(1)),
                 Ok(Err(SenderDropped))
