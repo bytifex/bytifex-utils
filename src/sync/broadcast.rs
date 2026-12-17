@@ -210,10 +210,10 @@ impl<T> Sender<T> {
     pub fn send(&mut self, object: T) {
         self.receiver_subscriptions.handle_to_be_removed();
 
-        self.receivers_cache = {
+        {
             let subscriptions = self.receiver_subscriptions.subscriptions.lock();
-            subscriptions.iter().cloned().collect::<Vec<_>>()
-        };
+            self.receivers_cache.extend(subscriptions.iter().cloned());
+        }
 
         for receiver in self.receivers_cache.drain(..) {
             (receiver.deliver)(&object);
