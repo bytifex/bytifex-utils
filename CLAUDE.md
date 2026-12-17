@@ -30,3 +30,10 @@ After each phase
 
 - When renaming a concept, rename all related identifiers, types, fields, functions, variables,
   files and docs consistently. Follow the consistent-rename skill.
+
+## Platform support
+
+The code must build and work on wasm32 in the browser, Android, iOS, Linux, Windows and macOS.
+- No API that is missing or panics on wasm32-unknown-unknown (threads, blocking, std::fs,
+  std::time::Instant, std::process) unless it is behind a cfg or feature with a portable fallback.
+- New dependencies must support all of these targets; check their features (e.g. tokio on wasm).
