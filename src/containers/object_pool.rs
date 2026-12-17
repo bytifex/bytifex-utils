@@ -219,17 +219,23 @@ impl<T, IndexType: ObjectPoolIndex> ObjectPool<T, IndexType> {
     /// point to a live object. The last object is moved into the freed position.
     pub fn release_object(&mut self, index: IndexType) -> Option<T> {
         let index: DefaultObjectPoolIndex = index.into();
-        let slot = self.slots.get_mut(index.index)?;
+        let slot = self.slots.get(index.index)?;
         if slot.version != index.version {
             return None;
         }
 
-        // a matching version is odd (live) and at most MAX_REUSABLE_RELEASED_VERSION + 1,
-        // so this cannot overflow
+        Some(self.release_at(index.index, slot.dense_index))
+    }
+
+    /// Releases the live object in slot `index`, stored at `dense_index` in `values`, and
+    /// returns it. The last object is moved into the freed position.
+    fn release_at(&mut self, index: usize, dense_index: usize) -> T {
+        let slot = &mut self.slots[index];
+        // a live slot's version is odd and at most MAX_REUSABLE_RELEASED_VERSION + 1, so this
+        // cannot overflow
         slot.version += 1;
-        let dense_index = slot.dense_index;
         if slot.version <= MAX_REUSABLE_RELEASED_VERSION {
-            self.free_slots.push(Reverse(index.index));
+            self.free_slots.push(Reverse(index));
         }
 
         // the last object moves into the freed position: point its slot there
@@ -239,7 +245,7 @@ impl<T, IndexType: ObjectPoolIndex> ObjectPool<T, IndexType> {
             self.slots[moved_slot].dense_index = dense_index;
         }
 
-        Some(value)
+        value
     }
 
     pub fn get_ref(&self, index: IndexType) -> Option<&T> {
@@ -314,7 +320,7 @@ impl<T, IndexType: ObjectPoolIndex> ObjectPool<T, IndexType> {
                 dense_index += 1;
             } else {
                 // the last, not yet visited object moves into `dense_index`: visit it next
-                self.release_object(self.index_at(dense_index).into());
+                self.release_at(self.dense_to_slot[dense_index], dense_index);
             }
         }
     }
@@ -335,15 +341,6 @@ impl<T, IndexType: ObjectPoolIndex> ObjectPool<T, IndexType> {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
-    }
-
-    /// The handle of the object at `dense_index` in `values`.
-    fn index_at(&self, dense_index: usize) -> DefaultObjectPoolIndex {
-        let index = self.dense_to_slot[dense_index];
-        DefaultObjectPoolIndex {
-            index,
-            version: self.slots[index].version,
-        }
     }
 }
 
