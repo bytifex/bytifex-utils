@@ -46,9 +46,7 @@ fn main() {
     });
 
     let mut map = Map::new();
-    let mut indices: Vec<_> = (0..N as u64)
-        .map(|value| map.insert(value))
-        .collect();
+    let mut indices: Vec<_> = (0..N as u64).map(|value| map.insert(value)).collect();
     rng.shuffle(&mut indices);
 
     bench("get (random order)", || {
