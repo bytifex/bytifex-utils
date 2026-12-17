@@ -5,11 +5,12 @@ use std::{
     borrow::{Borrow, BorrowMut, Cow},
     cmp::Ordering,
     convert::Infallible,
+    error::Error,
     fmt,
     hash::{Hash, Hasher},
     mem::DropGuard,
-    ops::{Deref, DerefMut},
-    str::{self, FromStr},
+    ops::{Add, AddAssign, Deref, DerefMut},
+    str::{self, FromStr, Utf8Error},
 };
 
 use super::sbo_vec::SboVec;
@@ -64,6 +65,35 @@ impl<const N: usize> SboString<N> {
         Self {
             bytes: SboVec::with_capacity(capacity),
         }
+    }
+
+    /// Converts `bytes` into a string if they are valid UTF-8, keeping their storage, inline or
+    /// on the heap. Otherwise the error gives them back.
+    ///
+    /// ```
+    /// # use bytifex_utils::{containers::sbo_string::SboString, sbo_vec};
+    /// let text: SboString = SboString::from_utf8(sbo_vec![b'h', b'i']).unwrap();
+    /// assert_eq!(text, "hi");
+    ///
+    /// let error = SboString::<23>::from_utf8(sbo_vec![b'h', 0xff]).unwrap_err();
+    /// assert_eq!(error.utf8_error().valid_up_to(), 1);
+    /// assert_eq!(error.into_bytes(), [b'h', 0xff]);
+    /// ```
+    pub fn from_utf8(bytes: SboVec<u8, N>) -> Result<Self, FromUtf8Error<N>> {
+        match str::from_utf8(&bytes) {
+            Ok(_) => Ok(Self { bytes }),
+            Err(error) => Err(FromUtf8Error { bytes, error }),
+        }
+    }
+
+    /// Converts `bytes` into a string without checking that they are valid UTF-8, keeping their
+    /// storage, inline or on the heap.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be valid UTF-8.
+    pub unsafe fn from_utf8_unchecked(bytes: SboVec<u8, N>) -> Self {
+        Self { bytes }
     }
 
     /// The number of bytes the string can hold without reallocating.
@@ -221,10 +251,51 @@ impl<const N: usize> SboString<N> {
         }
     }
 
+    /// Converts into its bytes, keeping their storage, inline or on the heap.
+    pub fn into_bytes(self) -> SboVec<u8, N> {
+        self.bytes
+    }
+
     /// Converts into a `String`. Inline bytes are moved into a new allocation.
     pub fn into_string(self) -> String {
         // SAFETY: `bytes` is always valid UTF-8.
         unsafe { String::from_utf8_unchecked(self.bytes.into_vec()) }
+    }
+}
+
+/// The error of [`SboString::from_utf8`]: the bytes are not valid UTF-8. It gives them back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FromUtf8Error<const N: usize = 23> {
+    bytes: SboVec<u8, N>,
+    error: Utf8Error,
+}
+
+impl<const N: usize> FromUtf8Error<N> {
+    /// The bytes that were not valid UTF-8.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Converts into the bytes that were not valid UTF-8.
+    pub fn into_bytes(self) -> SboVec<u8, N> {
+        self.bytes
+    }
+
+    /// Where and why the bytes are not valid UTF-8.
+    pub fn utf8_error(&self) -> Utf8Error {
+        self.error
+    }
+}
+
+impl<const N: usize> fmt::Display for FromUtf8Error<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl<const N: usize> Error for FromUtf8Error<N> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
     }
 }
 
@@ -361,6 +432,23 @@ impl<const N: usize> FromStr for SboString<N> {
 impl<const N: usize> From<SboString<N>> for String {
     fn from(string: SboString<N>) -> Self {
         string.into_string()
+    }
+}
+
+impl<const N: usize> Add<&str> for SboString<N> {
+    type Output = Self;
+
+    /// Appends `other`, like [`push_str`](SboString::push_str).
+    fn add(mut self, other: &str) -> Self {
+        self.push_str(other);
+        self
+    }
+}
+
+impl<const N: usize> AddAssign<&str> for SboString<N> {
+    /// Appends `other`, like [`push_str`](SboString::push_str).
+    fn add_assign(&mut self, other: &str) {
+        self.push_str(other);
     }
 }
 
@@ -658,6 +746,51 @@ mod tests {
     fn default_size_is_32_bytes_on_64_bit() {
         assert_eq!(size_of::<SboString>(), 32);
         assert_eq!(size_of::<SboString<24>>(), 40);
+    }
+
+    #[test]
+    fn from_utf8_keeps_the_storage() {
+        let inline = SboString::<4>::from_utf8(SboVec::from_iter(*b"ab")).unwrap();
+        assert_eq!(inline, "ab");
+        assert!(!inline.spilled());
+
+        let spilled = SboString::<4>::from_utf8(SboVec::from(b"ab".to_vec())).unwrap();
+        assert_eq!(spilled, "ab");
+        assert!(spilled.spilled());
+    }
+
+    #[test]
+    fn from_utf8_error_gives_the_bytes_back() {
+        let bytes = SboVec::<u8, 8>::from_iter([b'a', 0xc3, b'b']);
+        let error = SboString::from_utf8(bytes.clone()).unwrap_err();
+
+        assert_eq!(error.as_bytes(), &bytes[..]);
+        assert_eq!(error.utf8_error().valid_up_to(), 1);
+        assert_eq!(error.to_string(), error.utf8_error().to_string());
+        assert!(error.source().is_some());
+        assert_eq!(error.into_bytes(), bytes);
+    }
+
+    #[test]
+    fn from_utf8_unchecked_and_into_bytes() {
+        let bytes = SboVec::<u8, 8>::from_iter("é".bytes());
+        // SAFETY: the bytes come from a `str`.
+        let string = unsafe { SboString::from_utf8_unchecked(bytes) };
+        assert_eq!(string, "é");
+
+        let bytes = string.into_bytes();
+        assert!(!bytes.spilled());
+        assert_eq!(bytes, "é".as_bytes());
+    }
+
+    #[test]
+    fn add_and_add_assign_append() {
+        let mut string = SboString::<4>::from("ab") + "cd";
+        assert!(!string.spilled());
+
+        string += "e";
+        assert!(string.spilled());
+        assert_eq!(string, "abcde");
     }
 
     #[test]
