@@ -8,7 +8,7 @@ use std::{
     task::{Poll, Waker},
 };
 
-use crate::containers::dense_slot_map::DenseSlotMap;
+use crate::containers::{dense_slot_map::DenseSlotMap, sbo_vec::SboVec};
 
 use super::{
     types::{ArcMutex, arc_mutex_new},
@@ -32,7 +32,9 @@ where
 type Wakers = ArcMutex<Vec<Waker>>;
 
 fn wake_all(wakers: &Wakers) {
-    for waker in mem::take(&mut *wakers.lock()) {
+    // taken in its own statement, so the lock is released before waking
+    let to_wake = mem::take(&mut *wakers.lock());
+    for waker in to_wake {
         waker.wake();
     }
 }
@@ -200,8 +202,16 @@ impl<T> Drop for Sender<T> {
             return;
         }
 
-        for subscription in self.receiver_subscriptions.subscriptions.lock().iter() {
-            wake_all(&subscription.wakers);
+        // collected first, so the subscriptions lock is released before waking
+        let all_wakers: SboVec<Wakers, 16> = self
+            .receiver_subscriptions
+            .subscriptions
+            .lock()
+            .iter()
+            .map(|subscription| subscription.wakers.clone())
+            .collect();
+        for wakers in &all_wakers {
+            wake_all(wakers);
         }
     }
 }
