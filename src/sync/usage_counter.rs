@@ -1,10 +1,17 @@
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// Counts its live clones. [`UsageCounterWatcher`]s observe the count without being counted.
+pub struct UsageCounter {
+    /// The number of live `UsageCounter`s sharing it. `None` only while `release` or `drop`
+    /// consumes this counter.
+    count: Option<Arc<AtomicUsize>>,
+}
 
 #[derive(Clone)]
-pub struct UsageCounter(Arc<()>);
-
-#[derive(Clone)]
-pub struct UsageCounterWatcher(Weak<()>);
+pub struct UsageCounterWatcher(Arc<AtomicUsize>);
 
 impl Default for UsageCounter {
     fn default() -> Self {
@@ -12,43 +19,77 @@ impl Default for UsageCounter {
     }
 }
 
+impl Clone for UsageCounter {
+    /// # Panics
+    ///
+    /// Panics if more than `isize::MAX` counters are alive (only possible by leaking them).
+    fn clone(&self) -> Self {
+        let count = self.count();
+        let previous = count.fetch_add(1, Ordering::Relaxed);
+        assert!(previous <= isize::MAX as usize, "UsageCounter overflow");
+        Self {
+            count: Some(count.clone()),
+        }
+    }
+}
+
+impl Drop for UsageCounter {
+    fn drop(&mut self) {
+        if let Some(count) = self.count.take() {
+            count.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 impl UsageCounter {
     pub fn new() -> Self {
-        Self(Arc::new(()))
+        Self {
+            count: Some(Arc::new(AtomicUsize::new(1))),
+        }
+    }
+
+    fn count(&self) -> &Arc<AtomicUsize> {
+        self.count
+            .as_ref()
+            .expect("a live UsageCounter always has its count")
     }
 
     pub fn is_this_the_last(&self) -> bool {
-        Arc::strong_count(&self.0) == 1
+        self.number_of_usages() == 1
     }
 
     pub fn number_of_usages(&self) -> usize {
-        Arc::strong_count(&self.0)
+        self.count().load(Ordering::Acquire)
     }
 
     /// Drops this counter and returns whether it was the last one.
     ///
     /// When the last counters are released on several threads at once, exactly one of them
     /// returns `true`.
-    pub fn release(self) -> bool {
-        Arc::into_inner(self.0).is_some()
+    pub fn release(mut self) -> bool {
+        let count = self
+            .count
+            .take()
+            .expect("a live UsageCounter always has its count");
+        count.fetch_sub(1, Ordering::AcqRel) == 1
     }
 
     pub fn watcher(&self) -> UsageCounterWatcher {
-        UsageCounterWatcher(Arc::downgrade(&self.0))
+        UsageCounterWatcher(self.count().clone())
     }
 }
 
 impl UsageCounterWatcher {
     pub fn is_observed_the_last(&self) -> bool {
-        Weak::strong_count(&self.0) == 1
+        self.number_of_usages() == 1
     }
 
     pub fn is_observed_dropped(&self) -> bool {
-        Weak::strong_count(&self.0) == 0
+        self.number_of_usages() == 0
     }
 
     pub fn number_of_usages(&self) -> usize {
-        Weak::strong_count(&self.0)
+        self.0.load(Ordering::Acquire)
     }
 }
 
