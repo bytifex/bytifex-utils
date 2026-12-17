@@ -3,7 +3,7 @@
 use crate::sync::notify::Notify;
 use std::{collections::VecDeque, sync::Arc};
 
-use crate::containers::object_pool::ObjectPool;
+use crate::containers::dense_slot_map::DenseSlotMap;
 
 use super::{
     types::{ArcMutex, arc_mutex_new},
@@ -53,10 +53,10 @@ impl<T> Clone for ReceiverSubscription<T> {
     }
 }
 
-crate::object_pool_index!(struct ReceiverSubscriptionIndex);
+crate::dense_slot_map_index!(struct ReceiverSubscriptionIndex);
 
 struct ReceiverSubscriptionList<T> {
-    subscriptions: ArcMutex<ObjectPool<ReceiverSubscription<T>, ReceiverSubscriptionIndex>>,
+    subscriptions: ArcMutex<DenseSlotMap<ReceiverSubscription<T>, ReceiverSubscriptionIndex>>,
     to_be_removed: ArcMutex<Vec<ReceiverSubscriptionIndex>>,
 }
 
@@ -131,7 +131,7 @@ impl<T> ReceiverQueue<T> {
 impl<T> ReceiverSubscriptionList<T> {
     fn new() -> Self {
         Self {
-            subscriptions: arc_mutex_new(ObjectPool::new()),
+            subscriptions: arc_mutex_new(DenseSlotMap::new()),
             to_be_removed: arc_mutex_new(Vec::new()),
         }
     }
@@ -149,17 +149,14 @@ impl<T> ReceiverSubscriptionList<T> {
         let delivery_queue = target_queue.clone();
         let delivery_filter_map_fn = filter_map_fn.clone();
         let notify = target_queue.notify.clone();
-        let queue_id = self
-            .subscriptions
-            .lock()
-            .create_object(ReceiverSubscription {
-                deliver: Arc::new(move |object| {
-                    if let Some(target) = delivery_filter_map_fn.filter_map(object) {
-                        delivery_queue.add_object_if_not_stopped(target);
-                    }
-                }),
-                notify,
-            });
+        let queue_id = self.subscriptions.lock().insert(ReceiverSubscription {
+            deliver: Arc::new(move |object| {
+                if let Some(target) = delivery_filter_map_fn.filter_map(object) {
+                    delivery_queue.add_object_if_not_stopped(target);
+                }
+            }),
+            notify,
+        });
         Receiver {
             receiver_subscriptions: self.clone(),
             queue_id,
@@ -174,7 +171,7 @@ impl<T> ReceiverSubscriptionList<T> {
 
         let mut to_be_removed_guard = self.to_be_removed.lock();
         while let Some(id) = to_be_removed_guard.pop() {
-            receiver_subscriptions_guard.release_object(id);
+            receiver_subscriptions_guard.remove(id);
         }
     }
 }

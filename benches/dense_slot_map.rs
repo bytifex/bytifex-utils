@@ -1,15 +1,15 @@
-//! ObjectPool micro benchmarks: `cargo bench --bench object_pool`
+//! DenseSlotMap micro benchmarks: `cargo bench --bench dense_slot_map`
 //!
-//! Every run performs `N` operations on a pool of `N` objects; the median of `RUNS` runs is printed.
+//! Every run performs `N` operations on a map of `N` objects; the median of `RUNS` runs is printed.
 
 use std::{
     hint::black_box,
     time::{Duration, Instant},
 };
 
-use bytifex_utils::containers::object_pool::{DefaultObjectPoolIndex, ObjectPool};
+use bytifex_utils::containers::dense_slot_map::{DefaultDenseSlotMapIndex, DenseSlotMap};
 
-type Pool = ObjectPool<u64, DefaultObjectPoolIndex>;
+type Map = DenseSlotMap<u64, DefaultDenseSlotMapIndex>;
 
 const N: usize = 100_000;
 const RUNS: usize = 31;
@@ -27,34 +27,34 @@ fn bench(name: &str, mut run: impl FnMut() -> Duration) {
 fn main() {
     let mut rng = fastrand::Rng::with_seed(1);
 
-    bench("create_object", || {
-        let mut pool = Pool::new();
+    bench("insert", || {
+        let mut map = Map::new();
         let start = Instant::now();
         for value in 0..N as u64 {
-            black_box(pool.create_object(value));
+            black_box(map.insert(value));
         }
         start.elapsed()
     });
 
-    bench("create_object_with_fn", || {
-        let mut pool = Pool::new();
+    bench("insert_with_index", || {
+        let mut map = Map::new();
         let start = Instant::now();
         for value in 0..N as u64 {
-            black_box(pool.create_object_with_fn(|_| Ok::<_, ()>(value)).is_ok());
+            black_box(map.insert_with_index(|_| Ok::<_, ()>(value)).is_ok());
         }
         start.elapsed()
     });
 
-    let mut pool = Pool::new();
+    let mut map = Map::new();
     let mut indices: Vec<_> = (0..N as u64)
-        .map(|value| pool.create_object(value))
+        .map(|value| map.insert(value))
         .collect();
     rng.shuffle(&mut indices);
 
-    bench("get_ref (random order)", || {
+    bench("get (random order)", || {
         let start = Instant::now();
         for &index in &indices {
-            black_box(pool.get_ref(index));
+            black_box(map.get(index));
         }
         start.elapsed()
     });
@@ -62,7 +62,7 @@ fn main() {
     bench("get_mut (random order)", || {
         let start = Instant::now();
         for &index in &indices {
-            if let Some(value) = pool.get_mut(index) {
+            if let Some(value) = map.get_mut(index) {
                 *value += 1;
             }
         }
@@ -71,18 +71,18 @@ fn main() {
 
     bench("iter", || {
         let start = Instant::now();
-        black_box(pool.iter().sum::<u64>());
+        black_box(map.iter().sum::<u64>());
         start.elapsed()
     });
 
-    // releases every object in random order, then fills the pool again from the free slots
+    // releases every object in random order, then fills the map again from the free slots
     bench("release + create (per pair)", || {
         let start = Instant::now();
         for &index in &indices {
-            black_box(pool.release_object(index));
+            black_box(map.remove(index));
         }
         for (index, value) in indices.iter_mut().zip(0..) {
-            *index = pool.create_object(value);
+            *index = map.insert(value);
         }
         let elapsed = start.elapsed();
 
