@@ -160,6 +160,10 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
         DefaultDenseSlotMapIndex { index, version }.into()
     }
 
+    /// Inserts the object returned by `f` and returns its index and a reference to it.
+    ///
+    /// `f` gets the new object's index before the object is stored. If `f` returns an error or
+    /// panics, nothing is inserted, and the index `f` got never refers to an object.
     pub fn insert_with_index<ErrorType>(
         &mut self,
         f: impl FnOnce(&IndexType) -> Result<T, ErrorType>,
@@ -201,15 +205,18 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
         Ok((map_index, &map.values[dense_index]))
     }
 
-    /// Burns the version handed out for the free slot `index` (the top of `free_slots`) by a
-    /// `insert_with_index` call whose callback failed or panicked.
+    /// Skips the next version of the free slot `index`, so the index with that version never
+    /// refers to an object. The slot stays free, or is retired if it passes
+    /// [`MAX_REUSABLE_RELEASED_VERSION`].
+    ///
+    /// `index` must be the top of `free_slots`.
     fn burn_reserved_slot(&mut self, index: usize) {
         let slot = &mut self.slots[index];
         // a free slot's version is even and at most MAX_REUSABLE_RELEASED_VERSION, so adding 2
         // keeps it even (free) and cannot overflow
         slot.version += 2;
         if slot.version > MAX_REUSABLE_RELEASED_VERSION {
-            // retire the slot; the callback cannot touch the map, so it is still on top
+            // retire the slot, which is the top of `free_slots`
             let retired = self.free_slots.pop();
             debug_assert_eq!(retired, Some(Reverse(index)));
         }
@@ -325,6 +332,10 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
         }
     }
 
+    /// Removes all objects and returns them as an iterator.
+    ///
+    /// The map starts over afterwards, with every slot version reset: an index from before the
+    /// drain can refer to an object inserted after it.
     pub fn drain(&mut self) -> DenseSlotMapDrain<T> {
         self.dense_to_slot.clear();
         self.slots.clear();

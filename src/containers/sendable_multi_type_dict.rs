@@ -80,6 +80,11 @@ impl SendableMultiTypeDict {
         }
     }
 
+    /// Stores `item` under `type_id` and returns it together with the item it replaced.
+    ///
+    /// `type_id` must be the `TypeId` of `item`'s type. Otherwise, for the type of `type_id`,
+    /// `get_item_ref` returns `None`, `remove` removes the item but returns `None`, and
+    /// `insert` and `get_or_insert_item_ref` panic.
     pub fn insert_any(
         &mut self,
         item: impl Any + Send + Sync + 'static,

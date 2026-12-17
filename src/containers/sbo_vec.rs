@@ -174,6 +174,10 @@ impl<T, const N: usize> SboVec<T, N> {
 
     /// Reserves capacity for at least `additional` more elements, spilling to the heap if the
     /// inline buffer is too small.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the new capacity overflows `usize` or exceeds `isize::MAX` bytes.
     pub fn reserve(&mut self, additional: usize) {
         match &mut self.storage {
             Storage::Inline { len, .. } => {
@@ -547,7 +551,6 @@ impl<T, const N: usize> AsMut<[T]> for SboVec<T, N> {
     }
 }
 
-/// Consistent with `Eq`, `Ord` and `Hash`, which all compare and hash the slice of elements.
 impl<T, const N: usize> Borrow<[T]> for SboVec<T, N> {
     fn borrow(&self) -> &[T] {
         self.as_slice()
