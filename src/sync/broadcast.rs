@@ -12,7 +12,7 @@ use crate::containers::dense_slot_map::DenseSlotMap;
 
 use super::{
     types::{ArcMutex, arc_mutex_new},
-    usage_counter::{UsageCounter, UsageCounterWatcher},
+    usage_counter::{ReleaseOutcome, UsageCounter, UsageCounterWatcher},
 };
 
 pub trait FilterMapFn<T, TargetType>: Send + Sync {
@@ -196,8 +196,7 @@ impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
         // releases the counter before waking, so woken receivers observe the drop; deciding
         // "last" from the release itself means senders dropped at once can't all skip the wake
-        let usage_counter = std::mem::take(&mut self.usage_counter);
-        if !usage_counter.release() {
+        if self.usage_counter.release() != ReleaseOutcome::LastReleased {
             return;
         }
 
@@ -314,7 +313,7 @@ where
     pub fn try_pop(&self) -> Result<Option<TargetType>, SenderDropped> {
         if let Some(object) = self.queue.queue.lock().pop_front() {
             Ok(Some(object))
-        } else if self.usage_counter_watcher.is_observed_dropped() {
+        } else if !self.usage_counter_watcher.is_observed_in_use() {
             Err(SenderDropped)
         } else {
             Ok(None)
