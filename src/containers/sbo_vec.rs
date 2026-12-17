@@ -675,7 +675,7 @@ impl<'a, T, const N: usize> IntoIterator for &'a mut SboVec<T, N> {
 
 /// Resolves `range` to `start..end` within a slice of `len` elements, panicking like slice
 /// indexing (and `Vec::drain`) does when it is out of bounds.
-fn resolve_range(range: impl RangeBounds<usize>, len: usize) -> (usize, usize) {
+pub(crate) fn resolve_range(range: impl RangeBounds<usize>, len: usize) -> (usize, usize) {
     let start = match range.start_bound() {
         Bound::Included(&start) => start,
         Bound::Excluded(&start) => start

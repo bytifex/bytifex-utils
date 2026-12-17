@@ -8,12 +8,13 @@ use std::{
     error::Error,
     fmt,
     hash::{Hash, Hasher},
+    iter::FusedIterator,
     mem::DropGuard,
-    ops::{Add, AddAssign, Deref, DerefMut},
+    ops::{Add, AddAssign, Deref, DerefMut, RangeBounds},
     str::{self, FromStr, Utf8Error},
 };
 
-use super::sbo_vec::SboVec;
+use super::sbo_vec::{SboVec, resolve_range};
 
 /// A small string with the interface of [`String`]: it keeps up to `N` bytes inline, without a
 /// heap allocation (small buffer optimization). Growing beyond `N` bytes moves them into a
@@ -234,6 +235,57 @@ impl<const N: usize> SboString<N> {
         }
     }
 
+    /// Removes the bytes in `range` and returns their `char`s as an iterator, like
+    /// [`String::drain`].
+    ///
+    /// The range is removed when the iterator is dropped, also the `char`s it did not return.
+    /// If the iterator is leaked (e.g. with [`mem::forget`](std::mem::forget)), the string
+    /// stays unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the start of `range` is after its end, its end is after `len`, or either is
+    /// not on a `char` boundary.
+    pub fn drain(&mut self, range: impl RangeBounds<usize>) -> Drain<'_, N> {
+        let (start, end) = self.resolve_char_range(range);
+        Drain {
+            string: self,
+            start,
+            end,
+            front: start,
+            back: end,
+        }
+    }
+
+    /// Replaces the bytes in `range` with `replace_with`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the start of `range` is after its end, its end is after `len`, or either is
+    /// not on a `char` boundary.
+    pub fn replace_range(&mut self, range: impl RangeBounds<usize>, replace_with: &str) {
+        let (start, end) = self.resolve_char_range(range);
+        self.bytes.drain(start..end);
+        // append, then rotate the replacement into place
+        self.bytes.extend_from_slice(replace_with.as_bytes());
+        self.bytes[start..].rotate_right(replace_with.len());
+    }
+
+    /// Resolves `range` to `start..end` within the string, panicking if it is out of bounds or
+    /// either end is not on a `char` boundary.
+    fn resolve_char_range(&self, range: impl RangeBounds<usize>) -> (usize, usize) {
+        let (start, end) = resolve_range(range, self.len());
+        assert!(
+            self.is_char_boundary(start),
+            "range start (is {start}) should be on a char boundary"
+        );
+        assert!(
+            self.is_char_boundary(end),
+            "range end (is {end}) should be on a char boundary"
+        );
+        (start, end)
+    }
+
     /// Splits off the bytes from `at` onwards and returns them. The returned string is stored
     /// inline if it has at most `N` bytes.
     ///
@@ -260,6 +312,62 @@ impl<const N: usize> SboString<N> {
     pub fn into_string(self) -> String {
         // SAFETY: `bytes` is always valid UTF-8.
         unsafe { String::from_utf8_unchecked(self.bytes.into_vec()) }
+    }
+}
+
+/// The iterator of [`SboString::drain`]: it returns the `char`s of the drained range and removes
+/// the range when it is dropped.
+pub struct Drain<'a, const N: usize = 23> {
+    string: &'a mut SboString<N>,
+    /// The range to remove.
+    start: usize,
+    end: usize,
+    /// `front..back` holds the `char`s not returned yet.
+    front: usize,
+    back: usize,
+}
+
+impl<const N: usize> Drain<'_, N> {
+    /// The `char`s not returned yet.
+    pub fn as_str(&self) -> &str {
+        &self.string[self.front..self.back]
+    }
+}
+
+impl<const N: usize> fmt::Debug for Drain<'_, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Drain").field(&self.as_str()).finish()
+    }
+}
+
+impl<const N: usize> Iterator for Drain<'_, N> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        let ch = self.as_str().chars().next()?;
+        self.front += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let bytes = self.back - self.front;
+        (bytes.div_ceil(4), Some(bytes))
+    }
+}
+
+impl<const N: usize> DoubleEndedIterator for Drain<'_, N> {
+    fn next_back(&mut self) -> Option<char> {
+        let ch = self.as_str().chars().next_back()?;
+        self.back -= ch.len_utf8();
+        Some(ch)
+    }
+}
+
+impl<const N: usize> FusedIterator for Drain<'_, N> {}
+
+impl<const N: usize> Drop for Drain<'_, N> {
+    fn drop(&mut self) {
+        self.string.bytes.drain(self.start..self.end);
     }
 }
 
@@ -683,6 +791,88 @@ mod tests {
         assert!(result.is_err());
         // "a" and "b" kept, the panic on the second 'é' leaves it and the rest unvisited
         assert_eq!(string, "abé😀");
+    }
+
+    #[test]
+    fn drain_returns_the_chars_and_removes_the_range() {
+        let mut string = SboString::<4>::from("aébé😀c");
+        assert!(string.spilled());
+
+        let drained: String = string.drain(1..10).collect();
+        assert_eq!(drained, "ébé😀");
+        assert_eq!(string, "ac");
+    }
+
+    #[test]
+    fn drain_from_both_ends() {
+        let mut string = SboString::<16>::from("aé😀b");
+        let mut drain = string.drain(..);
+
+        assert_eq!(drain.size_hint(), (2, Some(8)));
+        assert_eq!(drain.next_back(), Some('b'));
+        assert_eq!(drain.next(), Some('a'));
+        assert_eq!(drain.as_str(), "é😀");
+        assert_eq!(format!("{drain:?}"), r#"Drain("é😀")"#);
+        assert_eq!(drain.next_back(), Some('😀'));
+        assert_eq!(drain.next(), Some('é'));
+        assert_eq!(drain.next(), None);
+        assert_eq!(drain.next_back(), None);
+        drop(drain);
+
+        assert!(string.is_empty());
+    }
+
+    #[test]
+    fn drain_removes_unreturned_chars_when_dropped() {
+        let mut string = SboString::<16>::from("abcdef");
+        let mut drain = string.drain(1..=3);
+        assert_eq!(drain.next(), Some('b'));
+        drop(drain);
+
+        assert_eq!(string, "aef");
+    }
+
+    #[test]
+    fn leaked_drain_leaves_the_string_unchanged() {
+        let mut string = SboString::<16>::from("abc");
+        std::mem::forget(string.drain(1..));
+
+        assert_eq!(string, "abc");
+    }
+
+    #[test]
+    #[should_panic(expected = "char boundary")]
+    fn drain_inside_a_char_panics() {
+        SboString::<8>::from("aé").drain(2..);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of range")]
+    fn drain_after_the_end_panics() {
+        SboString::<8>::from("a").drain(..2);
+    }
+
+    #[test]
+    fn replace_range_with_shorter_longer_and_empty() {
+        let mut string = SboString::<8>::from("aébc");
+        string.replace_range(1..3, "x");
+        assert_eq!(string, "axbc");
+
+        string.replace_range(2.., "😀😀");
+        assert!(string.spilled());
+        assert_eq!(string, "ax😀😀");
+
+        string.replace_range(..2, "");
+        assert_eq!(string, "😀😀");
+
+        string.replace_range(4..4, "é");
+        assert_eq!(string, "😀é😀");
+    }
+
+    #[test]
+    #[should_panic(expected = "char boundary")]
+    fn replace_range_inside_a_char_panics() {
+        SboString::<8>::from("é").replace_range(..1, "x");
     }
 
     #[test]
