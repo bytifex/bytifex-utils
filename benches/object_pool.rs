@@ -78,8 +78,8 @@ fn main() {
     // releases every object in random order, then fills the pool again from the free slots
     bench("release + create (per pair)", || {
         let start = Instant::now();
-        for &index in &indices {
-            black_box(pool.release_object(index));
+        for mut index in indices.iter().copied() {
+            black_box(pool.release_object(&mut index));
         }
         for (index, value) in indices.iter_mut().zip(0..) {
             *index = pool.create_object(value);

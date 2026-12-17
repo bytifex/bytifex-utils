@@ -173,8 +173,8 @@ impl<T> ReceiverSubscriptionList<T> {
         let mut receiver_subscriptions_guard = self.subscriptions.lock();
 
         let mut to_be_removed_guard = self.to_be_removed.lock();
-        while let Some(id) = to_be_removed_guard.pop() {
-            receiver_subscriptions_guard.release_object(id);
+        while let Some(mut id) = to_be_removed_guard.pop() {
+            receiver_subscriptions_guard.release_object(&mut id);
         }
     }
 }

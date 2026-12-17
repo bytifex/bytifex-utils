@@ -2,14 +2,13 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::mem::DropGuard;
 
-use or_die::OrDie;
-
 pub trait ObjectPoolIndex:
     Sized + Into<DefaultObjectPoolIndex> + From<DefaultObjectPoolIndex>
 {
     fn invalid() -> Self;
+    fn is_valid(&self) -> bool;
     fn invalidate(&mut self) -> Self;
-    fn next_index<T>(&self, object_pool: &ObjectPool<T, Self>) -> Option<Self>;
+    fn next_index<T>(&self, object_pool: &ObjectPool<T, Self>) -> Self;
 }
 
 impl<IndexType> ObjectPoolIndex for IndexType
@@ -20,6 +19,11 @@ where
         DefaultObjectPoolIndex::invalid().into()
     }
 
+    fn is_valid(&self) -> bool {
+        let default_index: DefaultObjectPoolIndex = self.clone().into();
+        default_index.is_valid()
+    }
+
     fn invalidate(&mut self) -> Self {
         let mut id = Self::invalid();
         std::mem::swap(&mut id, self);
@@ -27,11 +31,9 @@ where
         id
     }
 
-    fn next_index<T>(&self, object_pool: &ObjectPool<T, Self>) -> Option<Self> {
+    fn next_index<T>(&self, object_pool: &ObjectPool<T, Self>) -> Self {
         let default_index: DefaultObjectPoolIndex = self.clone().into();
-        default_index
-            .next_index(object_pool)
-            .map(|index| index.into())
+        default_index.next_index(object_pool).into()
     }
 }
 
@@ -78,6 +80,12 @@ impl DefaultObjectPoolIndex {
         }
     }
 
+    /// Whether this is not the [`invalid`](Self::invalid) handle. It does not check whether the
+    /// object is still in a pool; use [`ObjectPool::get_ref`] for that.
+    pub fn is_valid(&self) -> bool {
+        *self != Self::invalid()
+    }
+
     pub fn invalidate(&mut self) -> Self {
         let mut id = Self::invalid();
         std::mem::swap(&mut id, self);
@@ -85,30 +93,51 @@ impl DefaultObjectPoolIndex {
         id
     }
 
+    /// The handle of the object stored right after this one in iteration (dense) order.
+    ///
+    /// Returns the invalid handle at the end, and for a stale handle, whose object has no
+    /// position anymore. To release objects while walking, continue from the handle that
+    /// [`ObjectPool::release_object`] leaves behind instead of calling this:
+    ///
+    /// ```
+    /// # use bytifex_utils::containers::object_pool::{DefaultObjectPoolIndex, ObjectPool};
+    /// let mut pool = ObjectPool::<u32, DefaultObjectPoolIndex>::new();
+    /// for value in 0..10 {
+    ///     pool.create_object(value);
+    /// }
+    ///
+    /// let mut cur = pool.first_index();
+    /// while cur.is_valid() {
+    ///     if pool.get_ref(cur).is_some_and(|value| value % 2 == 0) {
+    ///         pool.release_object(&mut cur);
+    ///     } else {
+    ///         cur = cur.next_index(&pool);
+    ///     }
+    /// }
+    ///
+    /// assert!(pool.iter().all(|value| value % 2 == 1));
+    /// assert_eq!(pool.len(), 5);
+    /// ```
     pub fn next_index<T, IndexType: ObjectPoolIndex>(
         &self,
         object_pool: &ObjectPool<T, IndexType>,
-    ) -> Option<Self> {
-        let mut next_index = self.index + 1;
-        while next_index < object_pool.objects.len() {
-            if let Some(object_wrapper) = object_pool.objects.get(next_index)
-                && object_wrapper.object.is_some()
+    ) -> Self {
+        match object_pool.slots.get(self.index) {
+            Some(slot)
+                if slot.version == self.version
+                    && slot.dense_index + 1 < object_pool.values.len() =>
             {
-                return Some(DefaultObjectPoolIndex {
-                    index: next_index,
-                    version: object_wrapper.version,
-                });
+                object_pool.index_at(slot.dense_index + 1)
             }
-            next_index += 1;
+            _ => Self::invalid(),
         }
-
-        None
     }
 }
 
-struct ObjectWrapper<T> {
+struct Slot {
     version: isize,
-    object: Option<T>,
+    /// Position of the object in `values`; meaningful only while the slot is live (odd version).
+    dense_index: usize,
 }
 
 /// The largest version a free slot may have and still be reused.
@@ -119,10 +148,17 @@ struct ObjectWrapper<T> {
 /// (ABA). Slots past this limit are retired, i.e. never reused.
 const MAX_REUSABLE_RELEASED_VERSION: isize = isize::MAX - 3;
 
+/// Stores its objects densely in one `Vec`, so iteration never skips gaps.
+///
+/// Handles point to slots, and a live slot points to its object's position in `values`.
+/// Releasing an object moves the last object into the freed position (`swap_remove`), so
+/// iteration order is not creation order once objects have been released.
 pub struct ObjectPool<T, IndexType: ObjectPoolIndex> {
-    objects: Vec<ObjectWrapper<T>>,
+    values: Vec<T>,
+    /// `dense_to_slot[i]` is the slot of `values[i]`.
+    dense_to_slot: Vec<usize>,
+    slots: Vec<Slot>,
     free_slots: BinaryHeap<Reverse<usize>>,
-    number_of_items: usize,
     _marker: std::marker::PhantomData<IndexType>,
 }
 
@@ -135,51 +171,51 @@ impl<T, IndexType: ObjectPoolIndex> Default for ObjectPool<T, IndexType> {
 impl<T, IndexType: ObjectPoolIndex> ObjectPool<T, IndexType> {
     pub fn new() -> Self {
         ObjectPool {
-            objects: Vec::new(),
+            values: Vec::new(),
+            dense_to_slot: Vec::new(),
+            slots: Vec::new(),
             free_slots: BinaryHeap::new(),
-            number_of_items: 0,
             _marker: Default::default(),
         }
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
         ObjectPool {
-            objects: Vec::with_capacity(capacity),
+            values: Vec::with_capacity(capacity),
+            dense_to_slot: Vec::with_capacity(capacity),
+            slots: Vec::with_capacity(capacity),
             free_slots: BinaryHeap::with_capacity(capacity),
-            number_of_items: 0,
             _marker: Default::default(),
         }
     }
 
     pub fn create_object(&mut self, value: T) -> IndexType {
-        match self.free_slots.pop() {
+        let dense_index = self.values.len();
+
+        let (index, version) = match self.free_slots.pop() {
             Some(Reverse(index)) => {
-                let obj = &mut self.objects[index];
-                obj.object = Some(value);
-                obj.version += 1;
+                let slot = &mut self.slots[index];
+                slot.version += 1;
+                slot.dense_index = dense_index;
 
-                self.number_of_items += 1;
-
-                DefaultObjectPoolIndex {
-                    index,
-                    version: obj.version,
-                }
-                .into()
+                (index, slot.version)
             }
             None => {
-                let index = self.objects.len();
+                let index = self.slots.len();
                 let version = 1;
-
-                self.objects.push(ObjectWrapper {
+                self.slots.push(Slot {
                     version,
-                    object: Some(value),
+                    dense_index,
                 });
 
-                self.number_of_items += 1;
-
-                DefaultObjectPoolIndex { index, version }.into()
+                (index, version)
             }
-        }
+        };
+
+        self.values.push(value);
+        self.dense_to_slot.push(index);
+
+        DefaultObjectPoolIndex { index, version }.into()
     }
 
     pub fn create_object_with_fn<ErrorType>(
@@ -191,17 +227,17 @@ impl<T, IndexType: ObjectPoolIndex> ObjectPool<T, IndexType> {
         let index = match self.free_slots.peek() {
             Some(&Reverse(index)) => index,
             None => {
-                let index = self.objects.len();
-                self.objects.push(ObjectWrapper {
+                let index = self.slots.len();
+                self.slots.push(Slot {
                     version: 0,
-                    object: None,
+                    dense_index: 0,
                 });
                 self.free_slots.push(Reverse(index));
                 index
             }
         };
 
-        let version = self.objects[index].version + 1;
+        let version = self.slots[index].version + 1;
         let pool_index: IndexType = DefaultObjectPoolIndex { index, version }.into();
 
         // `f` sees the handle before the slot is committed and may keep a copy of it. If `f`
@@ -211,198 +247,214 @@ impl<T, IndexType: ObjectPoolIndex> ObjectPool<T, IndexType> {
         let pool = DropGuard::dismiss(guard);
 
         pool.free_slots.pop();
-        pool.number_of_items += 1;
 
-        let obj = &mut pool.objects[index];
-        obj.object = Some(value);
-        obj.version = version;
+        let dense_index = pool.values.len();
+        let slot = &mut pool.slots[index];
+        slot.version = version;
+        slot.dense_index = dense_index;
 
-        Ok((pool_index, obj.object.as_ref().or_die()))
+        pool.values.push(value);
+        pool.dense_to_slot.push(index);
+
+        Ok((pool_index, &pool.values[dense_index]))
     }
 
     /// Burns the version handed out for the free slot `index` (the top of `free_slots`) by a
     /// `create_object_with_fn` call whose callback failed or panicked.
     fn burn_reserved_slot(&mut self, index: usize) {
-        let obj = &mut self.objects[index];
+        let slot = &mut self.slots[index];
         // a free slot's version is even and at most MAX_REUSABLE_RELEASED_VERSION, so adding 2
         // keeps it even (free) and cannot overflow
-        obj.version += 2;
-        if obj.version > MAX_REUSABLE_RELEASED_VERSION {
+        slot.version += 2;
+        if slot.version > MAX_REUSABLE_RELEASED_VERSION {
             // retire the slot; the callback cannot touch the pool, so it is still on top
             let retired = self.free_slots.pop();
             debug_assert_eq!(retired, Some(Reverse(index)));
         }
     }
 
-    pub fn release_object(&mut self, index: IndexType) -> Option<T> {
+    /// Releases the object `index` points to and returns it.
+    ///
+    /// The last object is moved into the freed position, and `index` is set to that object's
+    /// handle, which is the next one to visit when walking forward (see
+    /// [`DefaultObjectPoolIndex::next_index`]). If no object was moved, or `index` did not point
+    /// to a live object, `index` becomes invalid.
+    pub fn release_object(&mut self, index: &mut IndexType) -> Option<T> {
+        // stays invalid unless another object moves into the freed position
+        let released: DefaultObjectPoolIndex = index.invalidate().into();
+        let slot = self.slots.get_mut(released.index)?;
+        if slot.version != released.version {
+            return None;
+        }
+
+        // a matching version is odd (live) and at most MAX_REUSABLE_RELEASED_VERSION + 1,
+        // so this cannot overflow
+        slot.version += 1;
+        let dense_index = slot.dense_index;
+        if slot.version <= MAX_REUSABLE_RELEASED_VERSION {
+            self.free_slots.push(Reverse(released.index));
+        }
+
+        // the last object moves into the freed position: point its slot there
+        let value = self.values.swap_remove(dense_index);
+        self.dense_to_slot.swap_remove(dense_index);
+        if let Some(&moved_slot) = self.dense_to_slot.get(dense_index) {
+            self.slots[moved_slot].dense_index = dense_index;
+            *index = self.index_at(dense_index).into();
+        }
+
+        Some(value)
+    }
+
+    pub fn get_ref(&self, index: IndexType) -> Option<&T> {
         let index: DefaultObjectPoolIndex = index.into();
-        if index.index < self.objects.len() {
-            let obj = &mut self.objects[index.index];
-            if obj.version == index.version {
-                // a matching version is odd (live) and at most MAX_REUSABLE_RELEASED_VERSION + 1,
-                // so this cannot overflow
-                obj.version += 1;
-                if obj.version <= MAX_REUSABLE_RELEASED_VERSION {
-                    self.free_slots.push(Reverse(index.index));
-                }
-
-                self.number_of_items -= 1;
-
-                let mut object_opt = None;
-                std::mem::swap(&mut object_opt, &mut obj.object);
-
-                object_opt
-            } else {
-                None
-            }
+        let slot = self.slots.get(index.index)?;
+        if slot.version == index.version {
+            Some(&self.values[slot.dense_index])
         } else {
             None
         }
     }
 
-    pub fn get_ref(&self, index: IndexType) -> Option<&T> {
-        let index: DefaultObjectPoolIndex = index.into();
-        if index.index < self.objects.len() {
-            let obj = &self.objects[index.index];
-            if obj.version == index.version {
-                return obj.object.as_ref();
-            }
-        }
-
-        None
-    }
-
     pub fn get_mut(&mut self, index: IndexType) -> Option<&mut T> {
         let index: DefaultObjectPoolIndex = index.into();
-        if index.index < self.objects.len() {
-            let obj = &mut self.objects[index.index];
-            if obj.version == index.version {
-                return obj.object.as_mut();
-            }
+        let slot = self.slots.get(index.index)?;
+        if slot.version == index.version {
+            Some(&mut self.values[slot.dense_index])
+        } else {
+            None
         }
-
-        None
     }
 
     pub fn iter(&self) -> ObjectPoolIter<'_, T> {
         ObjectPoolIter {
-            inner_iterator: self.objects.iter(),
+            inner_iterator: self.values.iter(),
         }
     }
 
     pub fn iter_mut(&mut self) -> ObjectPoolIterMut<'_, T> {
         ObjectPoolIterMut {
-            inner_iterator: self.objects.iter_mut(),
+            inner_iterator: self.values.iter_mut(),
+        }
+    }
+
+    /// Iterates over the objects together with their handles, in the same order as
+    /// [`iter`](Self::iter).
+    ///
+    /// Much faster than walking with [`first_index`](Self::first_index) and
+    /// [`next_index`](DefaultObjectPoolIndex::next_index): it steps through positions, so the
+    /// loads of one step do not wait for the previous step's.
+    pub fn iter_with_index(&self) -> impl Iterator<Item = (IndexType, &T)> {
+        self.dense_to_slot
+            .iter()
+            .zip(&self.values)
+            .map(|(&index, value)| {
+                let handle = DefaultObjectPoolIndex {
+                    index,
+                    version: self.slots[index].version,
+                };
+                (handle.into(), value)
+            })
+    }
+
+    /// Keeps only the objects for which `keep` returns `true` and releases the others, like
+    /// [`Vec::retain`]. `keep` is called exactly once for each object.
+    ///
+    /// Unlike `Vec::retain`, the order of the kept objects is not preserved: every release
+    /// moves the last object into the freed position.
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let mut dense_index = 0;
+        while dense_index < self.values.len() {
+            if keep(&self.values[dense_index]) {
+                dense_index += 1;
+            } else {
+                // the last, not yet visited object moves into `dense_index`: visit it next
+                let mut index: IndexType = self.index_at(dense_index).into();
+                self.release_object(&mut index);
+            }
         }
     }
 
     pub fn drain(&mut self) -> ObjectPoolDrain<T> {
+        self.dense_to_slot.clear();
+        self.slots.clear();
         self.free_slots.clear();
-        self.number_of_items = 0;
 
         ObjectPoolDrain {
-            inner_iterator: std::mem::take(&mut self.objects).into_iter(),
+            inner_iterator: std::mem::take(&mut self.values).into_iter(),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.number_of_items
+        self.values.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.number_of_items == 0
+        self.values.is_empty()
     }
 
-    pub fn find_first_index(&self, pred: impl Fn(&T) -> bool) -> Option<IndexType> {
-        self.objects
-            .iter()
-            .position(|object_wrapper| {
-                if let Some(object) = object_wrapper.object.as_ref() {
-                    pred(object)
-                } else {
-                    false
-                }
-            })
-            .map(|index| {
-                DefaultObjectPoolIndex {
-                    index,
-                    version: self.objects[index].version,
-                }
-                .into()
-            })
+    /// The handle of the first object (in iteration order) matching `pred`, or the invalid
+    /// handle if none does.
+    pub fn find_first_index(&self, pred: impl Fn(&T) -> bool) -> IndexType {
+        match self.values.iter().position(pred) {
+            Some(dense_index) => self.index_at(dense_index).into(),
+            None => IndexType::invalid(),
+        }
     }
 
-    pub fn first_index(&self) -> Option<IndexType> {
-        self.objects
-            .iter()
-            .position(|object_wrapper| object_wrapper.object.is_some())
-            .map(|index| {
-                DefaultObjectPoolIndex {
-                    index,
-                    version: self.objects[index].version,
-                }
-                .into()
-            })
+    /// The handle of the first object in iteration order, or the invalid handle if the pool is
+    /// empty.
+    pub fn first_index(&self) -> IndexType {
+        if self.values.is_empty() {
+            IndexType::invalid()
+        } else {
+            self.index_at(0).into()
+        }
+    }
+
+    /// The handle of the object at `dense_index` in `values`.
+    fn index_at(&self, dense_index: usize) -> DefaultObjectPoolIndex {
+        let index = self.dense_to_slot[dense_index];
+        DefaultObjectPoolIndex {
+            index,
+            version: self.slots[index].version,
+        }
     }
 }
 
 pub struct ObjectPoolIter<'a, T> {
-    inner_iterator: std::slice::Iter<'a, ObjectWrapper<T>>,
+    inner_iterator: std::slice::Iter<'a, T>,
 }
 
 impl<'a, T> Iterator for ObjectPoolIter<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        for object_wrapper in self.inner_iterator.by_ref() {
-            let object = object_wrapper.object.as_ref();
-            if object.is_some() {
-                return object;
-            } else {
-                continue;
-            }
-        }
-
-        None
+        self.inner_iterator.next()
     }
 }
 
 pub struct ObjectPoolIterMut<'a, T> {
-    inner_iterator: std::slice::IterMut<'a, ObjectWrapper<T>>,
+    inner_iterator: std::slice::IterMut<'a, T>,
 }
 
 impl<'a, T> Iterator for ObjectPoolIterMut<'a, T> {
     type Item = &'a mut T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        for object_wrapper in self.inner_iterator.by_ref() {
-            let object = object_wrapper.object.as_mut();
-            if object.is_some() {
-                return object;
-            } else {
-                continue;
-            }
-        }
-
-        None
+        self.inner_iterator.next()
     }
 }
 
 pub struct ObjectPoolDrain<T> {
-    inner_iterator: std::vec::IntoIter<ObjectWrapper<T>>,
+    inner_iterator: std::vec::IntoIter<T>,
 }
 
 impl<T> Iterator for ObjectPoolDrain<T> {
     type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        for object_wrapper in self.inner_iterator.by_ref() {
-            if let Some(object) = object_wrapper.object {
-                return Some(object);
-            }
-        }
-
-        None
+        self.inner_iterator.next()
     }
 }
 
@@ -470,9 +522,9 @@ mod tests {
         assert_eq!(pool.get_ref(index3).cloned(), Some("item3".to_string()));
         assert_eq!(pool.get_ref(index4).cloned(), Some("item4".to_string()));
 
-        assert_eq!(pool.release_object(index2), Some("item2".to_string()));
-        assert_eq!(pool.release_object(index1), Some("item1".to_string()));
-        assert_eq!(pool.release_object(index4), Some("item4".to_string()));
+        assert_eq!(release(&mut pool, index2), Some("item2".to_string()));
+        assert_eq!(release(&mut pool, index1), Some("item1".to_string()));
+        assert_eq!(release(&mut pool, index4), Some("item4".to_string()));
 
         let index5 = pool.create_object("item5".to_string());
         assert_eq!(
@@ -503,9 +555,9 @@ mod tests {
 
         assert_eq!(pool.len(), 5);
 
-        assert_eq!(pool.release_object(index2), Some("item2".to_string()));
-        assert_eq!(pool.release_object(index1), Some("item1".to_string()));
-        assert_eq!(pool.release_object(index4), Some("item4".to_string()));
+        assert_eq!(release(&mut pool, index2), Some("item2".to_string()));
+        assert_eq!(release(&mut pool, index1), Some("item1".to_string()));
+        assert_eq!(release(&mut pool, index4), Some("item4".to_string()));
 
         assert_eq!(pool.len(), 2);
 
@@ -534,8 +586,16 @@ mod tests {
             .infallible()
             .0;
 
-        assert_eq!(pool.release_object(index2), Some("item2".to_string()));
-        assert!(pool.release_object(index2).is_none());
+        assert_eq!(release(&mut pool, index2), Some("item2".to_string()));
+        assert!(release(&mut pool, index2).is_none());
+    }
+
+    /// Releases through a copy of `index`, so the caller's handle stays as it was (stale).
+    fn release(
+        pool: &mut ObjectPool<String, DefaultObjectPoolIndex>,
+        mut index: DefaultObjectPoolIndex,
+    ) -> Option<String> {
+        pool.release_object(&mut index)
     }
 
     /// Calls `create_object_with_fn` with a callback that leaks its handle and then fails.
@@ -558,12 +618,12 @@ mod tests {
         let leaked = leak_handle_and_fail(&mut pool);
         assert_eq!(pool.len(), 0);
         assert_eq!(pool.iter().count(), 0);
-        assert_eq!(pool.first_index(), None);
+        assert!(!pool.first_index().is_valid());
 
         let index = pool.create_object("item0".to_string());
         assert_ne!(index, leaked);
         assert_eq!(pool.get_ref(leaked), None);
-        assert_eq!(pool.release_object(leaked), None);
+        assert_eq!(release(&mut pool, leaked), None);
         assert_eq!(pool.get_ref(index).cloned(), Some("item0".to_string()));
     }
 
@@ -572,7 +632,7 @@ mod tests {
         let mut pool = ObjectPool::<String, DefaultObjectPoolIndex>::new();
 
         let index0 = pool.create_object("item0".to_string());
-        assert_eq!(pool.release_object(index0), Some("item0".to_string()));
+        assert_eq!(release(&mut pool, index0), Some("item0".to_string()));
 
         let leaked = leak_handle_and_fail(&mut pool);
         assert_eq!(pool.len(), 0);
@@ -590,7 +650,7 @@ mod tests {
             }
         );
         assert_eq!(pool.get_ref(leaked), None);
-        assert_eq!(pool.release_object(leaked), None);
+        assert_eq!(release(&mut pool, leaked), None);
         assert_eq!(pool.len(), 1);
     }
 
@@ -619,12 +679,12 @@ mod tests {
         let _index0 = pool.create_object("item0".to_string());
 
         // fast-forward slot 0 to the last version that may still be reused
-        pool.objects[0].version = MAX_REUSABLE_RELEASED_VERSION - 1;
+        pool.slots[0].version = MAX_REUSABLE_RELEASED_VERSION - 1;
         let index = DefaultObjectPoolIndex {
             index: 0,
             version: MAX_REUSABLE_RELEASED_VERSION - 1,
         };
-        assert_eq!(pool.release_object(index), Some("item0".to_string()));
+        assert_eq!(release(&mut pool, index), Some("item0".to_string()));
 
         let index = pool.create_object("reused".to_string());
         assert_eq!(
@@ -636,7 +696,7 @@ mod tests {
         );
 
         // the next reuse would come too close to overflow: the slot is retired
-        assert_eq!(pool.release_object(index), Some("reused".to_string()));
+        assert_eq!(release(&mut pool, index), Some("reused".to_string()));
         let index = pool.create_object("fresh".to_string());
         assert_eq!(
             index,
@@ -654,12 +714,12 @@ mod tests {
         let _index0 = pool.create_object("item0".to_string());
 
         // slot 0 is free with the highest reusable version
-        pool.objects[0].version = MAX_REUSABLE_RELEASED_VERSION - 1;
+        pool.slots[0].version = MAX_REUSABLE_RELEASED_VERSION - 1;
         let index = DefaultObjectPoolIndex {
             index: 0,
             version: MAX_REUSABLE_RELEASED_VERSION - 1,
         };
-        assert_eq!(pool.release_object(index), Some("item0".to_string()));
+        assert_eq!(release(&mut pool, index), Some("item0".to_string()));
 
         // burning a version pushes the slot past the limit, so it must be retired
         let leaked = leak_handle_and_fail(&mut pool);
@@ -729,9 +789,9 @@ mod tests {
             assert_eq!(counter, 5);
         }
 
-        assert_eq!(pool.release_object(index1), Some("item1".to_string()));
-        assert_eq!(pool.release_object(index3), Some("item3".to_string()));
-        assert_eq!(pool.release_object(index4), Some("item4".to_string()));
+        assert_eq!(release(&mut pool, index1), Some("item1".to_string()));
+        assert_eq!(release(&mut pool, index3), Some("item3".to_string()));
+        assert_eq!(release(&mut pool, index4), Some("item4".to_string()));
 
         {
             let mut counter = 0;
@@ -781,9 +841,9 @@ mod tests {
             assert_eq!(counter, 5);
         }
 
-        assert_eq!(pool.release_object(index1), Some("item1".to_string()));
-        assert_eq!(pool.release_object(index3), Some("item3".to_string()));
-        assert_eq!(pool.release_object(index4), Some("item4".to_string()));
+        assert_eq!(release(&mut pool, index1), Some("item1".to_string()));
+        assert_eq!(release(&mut pool, index3), Some("item3".to_string()));
+        assert_eq!(release(&mut pool, index4), Some("item4".to_string()));
 
         {
             let mut counter = 0;
@@ -816,17 +876,17 @@ mod tests {
         let _index4 = pool.create_object("item2".to_string());
         let _index5 = pool.create_object("item2".to_string());
 
-        assert_eq!(pool.find_first_index(|item| item == "item0"), Some(index0));
-        assert_eq!(pool.find_first_index(|item| item == "item1"), Some(index1));
-        assert_eq!(pool.find_first_index(|item| item == "item2"), Some(index3));
-        assert_eq!(pool.find_first_index(|item| item == "item3"), None);
+        assert_eq!(pool.find_first_index(|item| item == "item0"), index0);
+        assert_eq!(pool.find_first_index(|item| item == "item1"), index1);
+        assert_eq!(pool.find_first_index(|item| item == "item2"), index3);
+        assert!(!pool.find_first_index(|item| item == "item3").is_valid());
     }
 
     #[test]
     fn next_index_on_empty_pool() {
         let pool = ObjectPool::<String, DefaultObjectPoolIndex>::new();
 
-        assert_eq!(pool.first_index(), None);
+        assert!(!pool.first_index().is_valid());
     }
 
     #[test]
@@ -836,11 +896,11 @@ mod tests {
         let index0 = pool.create_object("item0".to_string());
         let index1 = pool.create_object("item1".to_string());
 
-        let first = pool.first_index().unwrap();
+        let first = pool.first_index();
 
         assert_eq!(first, index0);
-        assert_eq!(first.next_index(&pool), Some(index1));
-        assert_eq!(index1.next_index(&pool), None);
+        assert_eq!(first.next_index(&pool), index1);
+        assert!(!index1.next_index(&pool).is_valid());
     }
 
     #[test]
@@ -851,29 +911,228 @@ mod tests {
         let index1 = pool.create_object("item1".to_string());
         let index2 = pool.create_object("item2".to_string());
         let index3 = pool.create_object("item3".to_string());
-        let first = pool.first_index().unwrap();
+        let first = pool.first_index();
 
-        assert_eq!(pool.release_object(index1), Some("item1".to_string()));
-        assert_eq!(pool.release_object(index2), Some("item2".to_string()));
+        assert_eq!(release(&mut pool, index1), Some("item1".to_string()));
+        assert_eq!(release(&mut pool, index2), Some("item2".to_string()));
 
-        assert_eq!(first.next_index(&pool), Some(index3));
-        assert_eq!(index3.next_index(&pool), None);
+        assert_eq!(first.next_index(&pool), index3);
+        assert!(!index3.next_index(&pool).is_valid());
     }
 
     #[test]
-    fn next_index_from_stale_handle_uses_position_not_version() {
+    fn next_index_from_stale_handle_returns_invalid() {
         let mut pool = ObjectPool::<String, DefaultObjectPoolIndex>::new();
 
         let index0 = pool.create_object("item0".to_string());
         let index1 = pool.create_object("item1".to_string());
         let index2 = pool.create_object("item2".to_string());
-        let first = pool.first_index().unwrap();
+        let first = pool.first_index();
 
-        assert_eq!(pool.release_object(index0), Some("item0".to_string()));
+        assert_eq!(release(&mut pool, index0), Some("item0".to_string()));
 
-        // `next` advances by index position and does not validate the current handle version.
-        assert_eq!(first.next_index(&pool), Some(index1));
-        assert_eq!(index1.next_index(&pool), Some(index2));
+        // a released object has no position anymore
+        assert!(!first.next_index(&pool).is_valid());
+
+        // item2 was moved into item0's position
+        assert_eq!(pool.first_index(), index2);
+        assert_eq!(index2.next_index(&pool), index1);
+        assert!(!index1.next_index(&pool).is_valid());
+    }
+
+    #[test]
+    fn release_moves_last_object_into_the_gap() {
+        let mut pool = ObjectPool::<String, DefaultObjectPoolIndex>::new();
+
+        let index0 = pool.create_object("item0".to_string());
+        let index1 = pool.create_object("item1".to_string());
+        let index2 = pool.create_object("item2".to_string());
+        let index3 = pool.create_object("item3".to_string());
+
+        assert_eq!(release(&mut pool, index1), Some("item1".to_string()));
+        assert_eq!(
+            pool.iter().collect::<Vec<_>>(),
+            vec!["item0", "item3", "item2"]
+        );
+
+        // the moved object is still reachable, changeable and releasable through its handle
+        assert_eq!(pool.get_ref(index3).cloned(), Some("item3".to_string()));
+        *pool.get_mut(index3).unwrap() = "item3 changed".to_string();
+        assert_eq!(
+            release(&mut pool, index3),
+            Some("item3 changed".to_string())
+        );
+        assert_eq!(pool.iter().collect::<Vec<_>>(), vec!["item0", "item2"]);
+
+        // releasing the last object moves nothing
+        assert_eq!(release(&mut pool, index2), Some("item2".to_string()));
+        assert_eq!(pool.iter().collect::<Vec<_>>(), vec!["item0"]);
+        assert_eq!(pool.get_ref(index0).cloned(), Some("item0".to_string()));
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn is_valid() {
+        let mut pool = ObjectPool::<String, DefaultObjectPoolIndex>::new();
+
+        assert!(!DefaultObjectPoolIndex::invalid().is_valid());
+
+        let mut index = pool.create_object("item0".to_string());
+        assert!(index.is_valid());
+        assert!(ObjectPoolIndex::is_valid(&index));
+
+        assert!(index.invalidate().is_valid());
+        assert!(!index.is_valid());
+    }
+
+    #[test]
+    fn release_object_sets_index_to_the_moved_object() {
+        let mut pool = ObjectPool::<String, DefaultObjectPoolIndex>::new();
+
+        let _index0 = pool.create_object("item0".to_string());
+        let index1 = pool.create_object("item1".to_string());
+        let index2 = pool.create_object("item2".to_string());
+        let index3 = pool.create_object("item3".to_string());
+
+        // item3 (last) moves into item1's position
+        let mut index = index1;
+        assert_eq!(pool.release_object(&mut index), Some("item1".to_string()));
+        assert_eq!(index, index3);
+
+        // item2 is last now: nothing moves
+        let mut index = index2;
+        assert_eq!(pool.release_object(&mut index), Some("item2".to_string()));
+        assert!(!index.is_valid());
+
+        // a stale handle releases nothing and becomes invalid
+        let mut index = index1;
+        assert_eq!(pool.release_object(&mut index), None);
+        assert!(!index.is_valid());
+
+        let mut index = DefaultObjectPoolIndex::invalid();
+        assert_eq!(pool.release_object(&mut index), None);
+        assert!(!index.is_valid());
+
+        assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn release_while_walking_visits_every_object_once() {
+        let mut pool = ObjectPool::<u32, DefaultObjectPoolIndex>::new();
+        for value in 0..100 {
+            pool.create_object(value);
+        }
+
+        // removes runs of consecutive objects, including the last one
+        let mut visited = Vec::new();
+        let mut cur = pool.first_index();
+        while cur.is_valid() {
+            let value = *pool.get_ref(cur).unwrap();
+            visited.push(value);
+
+            if !value.is_multiple_of(3) || value == 99 {
+                assert_eq!(pool.release_object(&mut cur), Some(value));
+            } else {
+                cur = cur.next_index(&pool);
+            }
+        }
+
+        visited.sort_unstable();
+        assert_eq!(visited, (0..100).collect::<Vec<_>>());
+
+        let mut remaining: Vec<_> = pool.iter().copied().collect();
+        remaining.sort_unstable();
+        assert_eq!(remaining, (0..99).step_by(3).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn iter_with_index_on_empty() {
+        let pool = ObjectPool::<String, DefaultObjectPoolIndex>::new();
+
+        assert_eq!(pool.iter_with_index().count(), 0);
+    }
+
+    #[test]
+    fn iter_with_index_returns_current_handles_in_iter_order() {
+        let mut pool = ObjectPool::<String, DefaultObjectPoolIndex>::new();
+
+        let index0 = pool.create_object("item0".to_string());
+        let index1 = pool.create_object("item1".to_string());
+        let index2 = pool.create_object("item2".to_string());
+        assert_eq!(release(&mut pool, index0), Some("item0".to_string()));
+
+        // reuses slot 0 with a new version
+        let index3 = pool.create_object("item3".to_string());
+        assert_eq!(index3.index, index0.index);
+        assert_ne!(index3, index0);
+
+        let pairs: Vec<_> = pool.iter_with_index().collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (index2, &"item2".to_string()),
+                (index1, &"item1".to_string()),
+                (index3, &"item3".to_string()),
+            ]
+        );
+        assert!(pool.iter().eq(pairs.iter().map(|(_, value)| *value)));
+        for (index, value) in pairs {
+            assert_eq!(pool.get_ref(index), Some(value));
+        }
+    }
+
+    #[test]
+    fn retain_on_empty() {
+        let mut pool = ObjectPool::<String, DefaultObjectPoolIndex>::new();
+
+        pool.retain(|_| panic!("called on an empty pool"));
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn retain_calls_keep_once_per_object() {
+        let mut pool = ObjectPool::<u32, DefaultObjectPoolIndex>::new();
+        let indices: Vec<_> = (0..100).map(|value| pool.create_object(value)).collect();
+
+        // releases runs of consecutive objects, including the last one
+        let mut visited = Vec::new();
+        pool.retain(|&value| {
+            visited.push(value);
+            value.is_multiple_of(3) && value != 99
+        });
+
+        visited.sort_unstable();
+        assert_eq!(visited, (0..100).collect::<Vec<_>>());
+
+        let mut remaining: Vec<_> = pool.iter().copied().collect();
+        remaining.sort_unstable();
+        assert_eq!(remaining, (0..99).step_by(3).collect::<Vec<_>>());
+        assert_eq!(pool.len(), 33);
+
+        // kept handles still work, released ones are stale
+        for (value, index) in (0..).zip(indices) {
+            if value % 3 == 0 && value != 99 {
+                assert_eq!(pool.get_ref(index), Some(&value));
+            } else {
+                assert_eq!(pool.get_ref(index), None);
+            }
+        }
+    }
+
+    #[test]
+    fn retain_frees_slots_for_reuse() {
+        let mut pool = ObjectPool::<String, DefaultObjectPoolIndex>::new();
+
+        let index0 = pool.create_object("item0".to_string());
+        let _index1 = pool.create_object("item1".to_string());
+
+        pool.retain(|item| item != "item0");
+        assert_eq!(pool.len(), 1);
+
+        let index2 = pool.create_object("item2".to_string());
+        assert_eq!(index2.index, index0.index);
+        assert_eq!(pool.get_ref(index0), None);
+        assert_eq!(pool.get_ref(index2).cloned(), Some("item2".to_string()));
     }
 
     #[test]
@@ -894,7 +1153,7 @@ mod tests {
         let index1 = pool.create_object("item1".to_string());
         let _index2 = pool.create_object("item2".to_string());
 
-        assert_eq!(pool.release_object(index1), Some("item1".to_string()));
+        assert_eq!(release(&mut pool, index1), Some("item1".to_string()));
 
         let _index3 = pool.create_object("item3".to_string());
 
@@ -904,15 +1163,15 @@ mod tests {
             items,
             vec![
                 "item0".to_string(),
-                "item3".to_string(),
-                "item2".to_string()
+                "item2".to_string(),
+                "item3".to_string()
             ]
         );
 
         assert!(pool.is_empty());
         assert_eq!(pool.len(), 0);
         assert_eq!(pool.iter().count(), 0);
-        assert_eq!(pool.first_index(), None);
+        assert!(!pool.first_index().is_valid());
     }
 
     #[test]
