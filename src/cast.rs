@@ -17,6 +17,9 @@ where
         if (*arc_clone).type_id() == TypeId::of::<CastType>() {
             let ptr = Arc::into_raw(arc_clone).cast::<CastType>();
 
+            // SAFETY: the value's `TypeId` (the concrete type's, for a `dyn Any`) is
+            // `CastType`'s, so `ptr` points to a `CastType` that `Arc::into_raw` handed out, and
+            // the cast only dropped the pointer metadata.
             Some(unsafe { Arc::from_raw(ptr) })
         } else {
             None
