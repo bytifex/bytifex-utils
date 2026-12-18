@@ -95,6 +95,20 @@ const MAX_REUSABLE_RELEASED_VERSION: isize = isize::MAX - 3;
 /// Handles point to slots, and a live slot points to its object's position in `values`.
 /// Removing an object moves the last object into the freed position (`swap_remove`), so
 /// iteration order is not creation order once objects have been removed.
+///
+/// # Deterministic indices
+///
+/// Indices and iteration order depend only on the sequence of operations, never on the objects,
+/// their type or the initial capacity. If the same operations are applied to two maps, even
+/// ones with different object types, they return the same indices and iterate in the same
+/// order. An index from one map can then be used with the other, e.g. to keep the columns of a
+/// struct-of-arrays in separate maps.
+///
+/// "The same operations" means the same calls in the same order, with the same indices, and
+/// the same outcomes where the caller decides them: whether an
+/// [`insert_with_index`](Self::insert_with_index) callback succeeds, fails or panics, and
+/// what each [`retain`](Self::retain) call to `keep` returns (`keep` visits objects in
+/// iteration order, so the n-th calls of both maps visit corresponding objects).
 pub struct DenseSlotMap<T, IndexType: DenseSlotMapIndex> {
     values: Vec<T>,
     /// `dense_to_slot[i]` is the slot of `values[i]`.
@@ -992,6 +1006,75 @@ mod tests {
         assert_eq!(map.get(index1), None);
         assert_eq!(map.remove(index0), None);
         assert_eq!(map.len(), 2);
+    }
+
+    fn assert_same_state<A, B>(
+        a: &DenseSlotMap<A, DefaultDenseSlotMapIndex>,
+        b: &DenseSlotMap<B, DefaultDenseSlotMapIndex>,
+    ) {
+        let slots = |slots: &[Slot]| {
+            slots
+                .iter()
+                .map(|slot| (slot.version, slot.dense_index))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(slots(&a.slots), slots(&b.slots));
+        assert_eq!(a.dense_to_slot, b.dense_to_slot);
+        assert_eq!(
+            a.free_slots.clone().into_sorted_vec(),
+            b.free_slots.clone().into_sorted_vec()
+        );
+        assert!(
+            a.iter_with_index()
+                .map(|(index, _)| index)
+                .eq(b.iter_with_index().map(|(index, _)| index))
+        );
+    }
+
+    #[test]
+    fn same_operations_give_same_indices_for_different_object_types() {
+        let mut rng = fastrand::Rng::with_seed(0x5107);
+        let mut a = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut b = DenseSlotMap::<(), DefaultDenseSlotMapIndex>::with_capacity(16);
+        let mut issued = Vec::new();
+
+        for step in 0..5000 {
+            match rng.u8(0..100) {
+                0..35 => {
+                    let index = a.insert(step.to_string());
+                    assert_eq!(b.insert(()), index);
+                    issued.push(index);
+                }
+                35..45 => {
+                    let index = a.insert_with_index(|_| Ok(step.to_string())).infallible().0;
+                    assert_eq!(b.insert_with_index(|_| Ok(())).infallible().0, index);
+                    issued.push(index);
+                }
+                45..50 => {
+                    assert!(a.insert_with_index(|_| Err::<String, ()>(())).is_err());
+                    assert!(b.insert_with_index(|_| Err::<(), ()>(())).is_err());
+                }
+                50..90 if !issued.is_empty() => {
+                    // may be live or stale
+                    let index = issued[rng.usize(..issued.len())];
+                    assert_eq!(a.remove(index).is_some(), b.remove(index).is_some());
+                }
+                90..98 => {
+                    let decisions: Vec<bool> = (0..a.len()).map(|_| rng.bool()).collect();
+                    let mut a_decisions = decisions.iter();
+                    a.retain(|_| *a_decisions.next().unwrap());
+                    let mut b_decisions = decisions.iter();
+                    b.retain(|_| *b_decisions.next().unwrap());
+                }
+                98..100 => {
+                    drop(a.drain());
+                    drop(b.drain());
+                }
+                _ => {}
+            }
+
+            assert_same_state(&a, &b);
+        }
     }
 
     #[test]
