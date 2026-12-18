@@ -239,13 +239,39 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
     /// Removes the object `index` points to and returns it, or `None` if `index` does not
     /// point to a live object. The last object is moved into the freed position.
     pub fn remove(&mut self, index: IndexType) -> Option<T> {
+        self.remove_with_position(index).map(|(_, value)| value)
+    }
+
+    /// Like [`remove`](Self::remove), but also returns the position the object had in
+    /// iteration order, which the last object now occupies (unless the removed one was last).
+    pub fn remove_with_position(&mut self, index: IndexType) -> Option<(usize, T)> {
         let index: DefaultDenseSlotMapIndex = index.into();
         let slot = self.slots.get(index.index)?;
         if slot.version != index.version {
             return None;
         }
 
-        Some(self.remove_at(index.index, slot.dense_index))
+        let position = slot.dense_index;
+        Some((position, self.remove_at(index.index, position)))
+    }
+
+    /// Returns the position of the object `index` points to in iteration order, or `None` if
+    /// `index` does not point to a live object. Positions change when objects are removed.
+    pub fn position_of(&self, index: IndexType) -> Option<usize> {
+        let index: DefaultDenseSlotMapIndex = index.into();
+        let slot = self.slots.get(index.index)?;
+        (slot.version == index.version).then_some(slot.dense_index)
+    }
+
+    /// Returns the index of the object at `position` in iteration order, or `None` if
+    /// `position` is not less than [`len`](Self::len).
+    pub fn index_at(&self, position: usize) -> Option<IndexType> {
+        let &index = self.dense_to_slot.get(position)?;
+        let handle = DefaultDenseSlotMapIndex {
+            index,
+            version: self.slots[index].version,
+        };
+        Some(handle.into())
     }
 
     /// Removes the live object in slot `index`, stored at `dense_index` in `values`, and
@@ -836,6 +862,53 @@ mod tests {
         assert_eq!(map.iter().collect::<Vec<_>>(), vec!["item0"]);
         assert_eq!(map.get(index0).cloned(), Some("item0".to_string()));
         assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn remove_with_position_returns_the_freed_position() {
+        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+
+        let index0 = map.insert("item0".to_string());
+        let index1 = map.insert("item1".to_string());
+        let index2 = map.insert("item2".to_string());
+
+        assert_eq!(
+            map.remove_with_position(index0),
+            Some((0, "item0".to_string()))
+        );
+        // the last object moved into position 0
+        assert_eq!(map.index_at(0), Some(index2));
+        assert_eq!(map.remove_with_position(index0), None);
+
+        assert_eq!(
+            map.remove_with_position(index1),
+            Some((1, "item1".to_string()))
+        );
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn position_of_and_index_at_follow_iteration_order() {
+        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        assert_eq!(map.index_at(0), None);
+
+        let index0 = map.insert("item0".to_string());
+        let index1 = map.insert("item1".to_string());
+        let index2 = map.insert("item2".to_string());
+        assert_eq!(map.remove(index0), Some("item0".to_string()));
+
+        assert_eq!(map.position_of(index0), None);
+        assert_eq!(map.position_of(index2), Some(0));
+        assert_eq!(map.position_of(index1), Some(1));
+        assert_eq!(map.index_at(0), Some(index2));
+        assert_eq!(map.index_at(1), Some(index1));
+        assert_eq!(map.index_at(2), None);
+
+        for (position, (index, value)) in map.iter_with_index().enumerate() {
+            assert_eq!(map.position_of(index), Some(position));
+            assert_eq!(map.index_at(position), Some(index));
+            assert_eq!(map.iter().nth(position), Some(value));
+        }
     }
 
     #[test]
