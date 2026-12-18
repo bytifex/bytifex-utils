@@ -185,12 +185,18 @@ impl<T> ReceiverSubscriptionList<T> {
     }
 
     fn handle_to_be_removed(&self) {
-        let mut receiver_subscriptions_guard = self.subscriptions.lock();
+        // dropped after the locks are released, because a subscription may own the last
+        // reference to a user filter function, whose captures can drop a sender or receiver
+        let mut removed = Vec::new();
 
+        let mut receiver_subscriptions_guard = self.subscriptions.lock();
         let mut to_be_removed_guard = self.to_be_removed.lock();
         while let Some(id) = to_be_removed_guard.pop() {
-            receiver_subscriptions_guard.remove(id);
+            removed.extend(receiver_subscriptions_guard.remove(id));
         }
+        drop(to_be_removed_guard);
+        drop(receiver_subscriptions_guard);
+        drop(removed);
     }
 }
 
@@ -534,6 +540,50 @@ mod tests {
         sender.send("0".to_string());
 
         assert_eq!(sender.receiver_subscriptions.subscriptions.lock().len(), 0);
+    }
+
+    #[test]
+    fn drop_receiver_whose_filter_owns_a_receiver() {
+        let mut sender = Sender::<usize>::new();
+        let inner = sender.create_receiver();
+        let outer = sender.create_mapped_receiver(move |object: &usize| {
+            let _inner = &inner;
+            Some(*object)
+        });
+        drop(outer);
+
+        // dropping the filter drops `inner`, which must not deadlock on the subscription locks
+        sender.send(0);
+        sender.send(1);
+
+        assert_eq!(sender.receiver_subscriptions.subscriptions.lock().len(), 0);
+    }
+
+    #[test]
+    fn stopped_receiver_rejects_an_object_whose_drop_uses_the_receiver() {
+        struct PopsOnDrop(Arc<parking_lot::Mutex<Option<Receiver<usize, PopsOnDrop>>>>);
+
+        impl Drop for PopsOnDrop {
+            fn drop(&mut self) {
+                if let Some(receiver) = &*self.0.lock() {
+                    assert!(receiver.try_pop().unwrap().is_none());
+                }
+            }
+        }
+
+        let mut sender = Sender::<usize>::new();
+        let slot = Arc::new(parking_lot::Mutex::new(None));
+        let filter_slot = slot.clone();
+        let mut receiver =
+            sender.create_mapped_receiver(move |_: &usize| Some(PopsOnDrop(filter_slot.clone())));
+        receiver.stop();
+        *slot.lock() = Some(receiver);
+
+        // the rejected object's drop pops, which must not deadlock on the receiver's queue lock
+        sender.send(0);
+
+        let receiver = slot.lock().take().unwrap();
+        assert!(receiver.try_pop().unwrap().is_none());
     }
 
     #[tokio::test]
