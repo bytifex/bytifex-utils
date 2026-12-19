@@ -8,8 +8,19 @@ The synchronization helpers have these usage considerations:
 # Small bufer optimized vec
 Write a benchmark for SboVec, compare it with Vec
 
-# SparseSlotMap
-Create a new type, a slot map that's optimized for adding and removing objects, name it SparseSlotMap, it should be drop-in-replacable with DenseSlotMap, consider creating a trait for them!
+# DenseSlotMap and SparseSlotMap follow ups
+
+Fix this: insert_with_index is slightly slower on SparseSlotMap (48 against 44 ns), because a fresh slot is marked free and then taken again.
+
+Use a fast path for bitmap words with no free slot in SparseSlotMap
+
+Use a bitmap similar to SparseSlotMap in DenseSlotMap!
+
+DenseSlotMap's and SparseSlotMap's iterators should provide a size hint!
+
+Once downstream has migrated, the three aliases can be removed
+
+Can't drain implemented in a way that does not collect the items in a temporary Vec? There is already a Vec for storing the items. The unoccupied ones could be simply skipped.
 
 # Doc review
 

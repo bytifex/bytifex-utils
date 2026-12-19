@@ -339,6 +339,8 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
     }
 }
 
+crate::containers::slot_map::impl_slot_map!(DenseSlotMap);
+
 pub struct DenseSlotMapIter<'a, T> {
     inner_iterator: std::slice::Iter<'a, T>,
 }

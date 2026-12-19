@@ -1,0 +1,142 @@
+use std::{collections::HashMap, fmt::Debug, hash::Hash};
+
+use bytifex_utils::{
+    containers::{dense_slot_map::DenseSlotMap, slot_map::SlotMap, sparse_slot_map::SparseSlotMap},
+    infallible::UnwrapInfallible,
+};
+
+bytifex_utils::slot_map_index!(struct TestIndex);
+
+const STEPS: u32 = 10_000;
+
+/// Checks that the map iterates over exactly the objects of `model`, in the same order with
+/// each of its iterators.
+fn check_iteration<M>(map: &mut M, model: &HashMap<M::Index, u32>)
+where
+    M: SlotMap<Value = u32>,
+    M::Index: Copy + Eq + Hash + Debug,
+{
+    let pairs: Vec<(M::Index, u32)> = map
+        .iter_with_index()
+        .map(|(index, value)| (index, *value))
+        .collect();
+    // every live object, and each of them once
+    assert_eq!(pairs.len(), model.len());
+    assert_eq!(pairs.iter().copied().collect::<HashMap<_, _>>(), *model);
+
+    assert!(map.iter().eq(pairs.iter().map(|(_, value)| value)));
+    assert!(
+        map.iter_mut()
+            .map(|value| *value)
+            .eq(pairs.iter().map(|(_, value)| *value))
+    );
+}
+
+/// Applies the random operations chosen by `seed` to a new map and to a model of it, and checks
+/// the map against the model. Returns every index the map handed out, in order.
+fn run_random_operations<M>(seed: u64, capacity: Option<usize>) -> Vec<M::Index>
+where
+    M: SlotMap<Value = u32>,
+    M::Index: Copy + Eq + Hash + Debug,
+{
+    let mut rng = fastrand::Rng::with_seed(seed);
+    let mut map = capacity.map_or_else(M::default, M::with_capacity);
+    // the live objects
+    let mut model = HashMap::<M::Index, u32>::new();
+    let mut issued = Vec::new();
+
+    for step in 0..STEPS {
+        match rng.u16(0..1000) {
+            0..350 => {
+                let index = map.insert(step);
+                assert_eq!(model.insert(index, step), None);
+                issued.push(index);
+            }
+            350..450 => {
+                let mut seen = None;
+                let (index, value) = map
+                    .insert_with_index(|index| {
+                        seen = Some(*index);
+                        Ok(step)
+                    })
+                    .infallible();
+                assert_eq!(*value, step);
+                assert_eq!(seen, Some(index));
+                assert_eq!(model.insert(index, step), None);
+                issued.push(index);
+            }
+            450..500 => {
+                let mut leaked = None;
+                let result = map.insert_with_index(|index| {
+                    leaked = Some(*index);
+                    Err::<u32, ()>(())
+                });
+                assert!(result.is_err());
+                // an index that never refers to an object
+                issued.extend(leaked);
+            }
+            500..850 if !issued.is_empty() => {
+                // may be live, stale or never have referred to an object
+                let index = issued[rng.usize(..issued.len())];
+                let expected = model.remove(&index);
+                assert_eq!(map.get(index).copied(), expected);
+                assert_eq!(map.remove(index), expected);
+                assert_eq!(map.get(index), None);
+            }
+            850..950 if !issued.is_empty() => {
+                let index = issued[rng.usize(..issued.len())];
+                let value = map.get_mut(index);
+                assert_eq!(value.as_deref(), model.get(&index));
+                if let Some(value) = value {
+                    *value += 1;
+                    model.entry(index).and_modify(|value| *value += 1);
+                }
+            }
+            950..955 => {
+                // decided by the object, as the maps visit their objects in different orders
+                let divisor = rng.u32(2..5);
+                let mut calls = 0;
+                map.retain(|value| {
+                    calls += 1;
+                    !value.is_multiple_of(divisor)
+                });
+                assert_eq!(calls, model.len());
+                model.retain(|_, value| !value.is_multiple_of(divisor));
+            }
+            955..956 => {
+                let mut drained: Vec<u32> = map.drain().collect();
+                let mut expected: Vec<u32> = model.drain().map(|(_, value)| value).collect();
+                drained.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(drained, expected);
+            }
+            _ => {}
+        }
+
+        assert_eq!(map.len(), model.len());
+        assert_eq!(map.is_empty(), model.is_empty());
+        if step % 16 == 0 {
+            check_iteration(&mut map, &model);
+        }
+    }
+    check_iteration(&mut map, &model);
+
+    issued
+}
+
+#[test]
+fn dense_and_sparse_maps_behave_alike_and_return_the_same_indices() {
+    type Dense = DenseSlotMap<u32, TestIndex>;
+    type Sparse = SparseSlotMap<u32, TestIndex>;
+
+    for seed in 0..4 {
+        let dense = run_random_operations::<Dense>(seed, None);
+        let sparse = run_random_operations::<Sparse>(seed, None);
+        assert!(dense.len() > STEPS as usize / 4);
+        assert_eq!(dense, sparse);
+
+        // the initial capacity changes nothing
+        assert_eq!(run_random_operations::<Dense>(seed, Some(1000)), dense);
+        assert_eq!(run_random_operations::<Sparse>(seed, Some(1000)), sparse);
+    }
+}

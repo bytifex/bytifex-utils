@@ -17,5 +17,5 @@ fastrand = "2.5.0"
 tokio = { version = "1.54.2", features = ["time", "macros", "rt"] }
 
 [[bench]]
-name = "dense_slot_map"
+name = "slot_map"
 harness = false

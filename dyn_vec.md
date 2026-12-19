@@ -114,7 +114,7 @@ a 32-bit one (`i686-unknown-linux-gnu`).
 
 ## Benchmark
 
-`benches/dyn_vec.rs`, in the style of `benches/dense_slot_map.rs`: push N closures, run them,
+`benches/dyn_vec.rs`, in the style of `benches/slot_map.rs`: push N closures, run them,
 clear; against `Vec<Box<dyn FnMut(&mut u64)>>`.
 
 - Closures with no captured data, with 8 bytes and with 64 bytes.

@@ -551,6 +551,8 @@ impl<T, IndexType: SlotMapIndex> SparseSlotMap<T, IndexType> {
     }
 }
 
+crate::containers::slot_map::impl_slot_map!(SparseSlotMap);
+
 pub struct SparseSlotMapIter<'a, T> {
     occupied_slots: OccupiedSlots<'a, &'a [Slot<T>]>,
 }
