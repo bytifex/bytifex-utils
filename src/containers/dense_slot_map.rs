@@ -2,78 +2,21 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::mem::DropGuard;
 
-pub trait DenseSlotMapIndex:
-    Sized + Into<DefaultDenseSlotMapIndex> + From<DefaultDenseSlotMapIndex>
-{
-    fn invalid() -> Self;
-    fn invalidate(&mut self) -> Self;
-}
+use crate::containers::slot_map::{DefaultSlotMapIndex, SlotMapIndex};
 
-impl<IndexType> DenseSlotMapIndex for IndexType
-where
-    IndexType: From<DefaultDenseSlotMapIndex> + Into<DefaultDenseSlotMapIndex>,
-{
-    fn invalid() -> Self {
-        DefaultDenseSlotMapIndex::invalid().into()
-    }
+// The old name of `SlotMapIndex`. It has no `#[deprecated]` because rustc does not report uses
+// of a deprecated re-export, and a trait has no other kind of alias.
+pub use crate::containers::slot_map::SlotMapIndex as DenseSlotMapIndex;
 
-    fn invalidate(&mut self) -> Self {
-        let mut id = Self::invalid();
-        std::mem::swap(&mut id, self);
+#[deprecated(note = "renamed to `containers::slot_map::DefaultSlotMapIndex`")]
+pub type DefaultDenseSlotMapIndex = DefaultSlotMapIndex;
 
-        id
-    }
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct DefaultDenseSlotMapIndex {
-    index: usize,
-    version: isize,
-}
-
-/// Declares a newtype wrapping [`DefaultDenseSlotMapIndex`] with the `From`/`Into` impls
-/// required by [`DenseSlotMapIndex`], so it can be used as an [`DenseSlotMap`] index type.
-///
-/// Usable both inside and outside this crate, e.g.:
-/// ```
-/// bytifex_utils::dense_slot_map_index!(struct MyIndex);
-/// bytifex_utils::dense_slot_map_index!(pub struct MyPublicIndex);
-/// ```
+#[deprecated(note = "renamed to `slot_map_index!`")]
 #[macro_export]
 macro_rules! dense_slot_map_index {
-    ($(#[$meta:meta])* $vis:vis struct $name:ident) => {
-        $(#[$meta])*
-        #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-        $vis struct $name($crate::containers::dense_slot_map::DefaultDenseSlotMapIndex);
-
-        impl ::std::convert::From<$name> for $crate::containers::dense_slot_map::DefaultDenseSlotMapIndex {
-            fn from(index: $name) -> $crate::containers::dense_slot_map::DefaultDenseSlotMapIndex {
-                index.0
-            }
-        }
-
-        impl ::std::convert::From<$crate::containers::dense_slot_map::DefaultDenseSlotMapIndex> for $name {
-            fn from(index: $crate::containers::dense_slot_map::DefaultDenseSlotMapIndex) -> Self {
-                Self(index)
-            }
-        }
+    ($($declaration:tt)*) => {
+        $crate::slot_map_index!($($declaration)*);
     };
-}
-
-impl DefaultDenseSlotMapIndex {
-    pub fn invalid() -> Self {
-        Self {
-            index: 0,
-            version: -1,
-        }
-    }
-
-    pub fn invalidate(&mut self) -> Self {
-        let mut id = Self::invalid();
-        std::mem::swap(&mut id, self);
-
-        id
-    }
 }
 
 struct Slot {
@@ -109,7 +52,7 @@ const MAX_REUSABLE_RELEASED_VERSION: isize = isize::MAX - 3;
 /// [`insert_with_index`](Self::insert_with_index) callback succeeds, fails or panics, and
 /// what each [`retain`](Self::retain) call to `keep` returns (`keep` visits objects in
 /// iteration order, so the n-th calls of both maps visit corresponding objects).
-pub struct DenseSlotMap<T, IndexType: DenseSlotMapIndex> {
+pub struct DenseSlotMap<T, IndexType: SlotMapIndex> {
     values: Vec<T>,
     /// `dense_to_slot[i]` is the slot of `values[i]`.
     dense_to_slot: Vec<usize>,
@@ -118,13 +61,13 @@ pub struct DenseSlotMap<T, IndexType: DenseSlotMapIndex> {
     _marker: std::marker::PhantomData<IndexType>,
 }
 
-impl<T, IndexType: DenseSlotMapIndex> Default for DenseSlotMap<T, IndexType> {
+impl<T, IndexType: SlotMapIndex> Default for DenseSlotMap<T, IndexType> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
+impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
     pub fn new() -> Self {
         DenseSlotMap {
             values: Vec::new(),
@@ -171,7 +114,7 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
         self.values.push(value);
         self.dense_to_slot.push(index);
 
-        DefaultDenseSlotMapIndex { index, version }.into()
+        DefaultSlotMapIndex { index, version }.into()
     }
 
     /// Inserts the object returned by `f` and returns its index and a reference to it.
@@ -198,7 +141,7 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
         };
 
         let version = self.slots[index].version + 1;
-        let map_index: IndexType = DefaultDenseSlotMapIndex { index, version }.into();
+        let map_index: IndexType = DefaultSlotMapIndex { index, version }.into();
 
         // `f` sees the handle before the slot is committed and may keep a copy of it. If `f`
         // fails or panics, the guard burns that version so it is never issued again.
@@ -245,7 +188,7 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
     /// Like [`remove`](Self::remove), but also returns the position the object had in
     /// iteration order, which the last object now occupies (unless the removed one was last).
     pub fn remove_with_position(&mut self, index: IndexType) -> Option<(usize, T)> {
-        let index: DefaultDenseSlotMapIndex = index.into();
+        let index: DefaultSlotMapIndex = index.into();
         let slot = self.slots.get(index.index)?;
         if slot.version != index.version {
             return None;
@@ -258,7 +201,7 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
     /// Returns the position of the object `index` points to in iteration order, or `None` if
     /// `index` does not point to a live object. Positions change when objects are removed.
     pub fn position_of(&self, index: IndexType) -> Option<usize> {
-        let index: DefaultDenseSlotMapIndex = index.into();
+        let index: DefaultSlotMapIndex = index.into();
         let slot = self.slots.get(index.index)?;
         (slot.version == index.version).then_some(slot.dense_index)
     }
@@ -267,7 +210,7 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
     /// `position` is not less than [`len`](Self::len).
     pub fn index_at(&self, position: usize) -> Option<IndexType> {
         let &index = self.dense_to_slot.get(position)?;
-        let handle = DefaultDenseSlotMapIndex {
+        let handle = DefaultSlotMapIndex {
             index,
             version: self.slots[index].version,
         };
@@ -302,7 +245,7 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
     }
 
     pub fn get(&self, index: IndexType) -> Option<&T> {
-        let index: DefaultDenseSlotMapIndex = index.into();
+        let index: DefaultSlotMapIndex = index.into();
         let slot = self.slots.get(index.index)?;
         if slot.version == index.version {
             Some(&self.values[slot.dense_index])
@@ -312,7 +255,7 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
     }
 
     pub fn get_mut(&mut self, index: IndexType) -> Option<&mut T> {
-        let index: DefaultDenseSlotMapIndex = index.into();
+        let index: DefaultSlotMapIndex = index.into();
         let slot = self.slots.get(index.index)?;
         if slot.version == index.version {
             Some(&mut self.values[slot.dense_index])
@@ -340,7 +283,7 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
             .iter()
             .zip(&self.values)
             .map(|(&index, value)| {
-                let handle = DefaultDenseSlotMapIndex {
+                let handle = DefaultSlotMapIndex {
                     index,
                     version: self.slots[index].version,
                 };
@@ -355,8 +298,8 @@ impl<T, IndexType: DenseSlotMapIndex> DenseSlotMap<T, IndexType> {
     /// moves the last object into the freed position.
     ///
     /// ```
-    /// # use bytifex_utils::containers::dense_slot_map::{DefaultDenseSlotMapIndex, DenseSlotMap};
-    /// let mut map = DenseSlotMap::<u32, DefaultDenseSlotMapIndex>::new();
+    /// # use bytifex_utils::containers::{dense_slot_map::DenseSlotMap, slot_map::DefaultSlotMapIndex};
+    /// let mut map = DenseSlotMap::<u32, DefaultSlotMapIndex>::new();
     /// for value in 0..10 {
     ///     map.insert(value);
     /// }
@@ -446,7 +389,7 @@ mod tests {
 
     #[test]
     fn insert_remove_insert() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let index0 = map.insert("item0".to_string());
         let index1 = map.insert("item1".to_string());
@@ -462,35 +405,35 @@ mod tests {
 
         assert_eq!(
             index0,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 0,
                 version: 1
             }
         );
         assert_eq!(
             index1,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 1,
                 version: 1
             }
         );
         assert_eq!(
             index2,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 2,
                 version: 1
             }
         );
         assert_eq!(
             index3,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 3,
                 version: 1
             }
         );
         assert_eq!(
             index4,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 4,
                 version: 1
             }
@@ -509,7 +452,7 @@ mod tests {
         let index5 = map.insert("item5".to_string());
         assert_eq!(
             index5,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 1,
                 version: 3
             }
@@ -519,7 +462,7 @@ mod tests {
 
     #[test]
     fn accessing_removed_object() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let _index0 = map.insert("item0".to_string());
         let index1 = map.insert("item1".to_string());
@@ -552,7 +495,7 @@ mod tests {
 
     #[test]
     fn removing_invalid_index() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let _index0 = map.insert("item0".to_string());
         let _index1 = map.insert("item1".to_string());
@@ -572,9 +515,9 @@ mod tests {
 
     /// Calls `insert_with_index` with a callback that leaks its handle and then fails.
     fn leak_handle_and_fail(
-        map: &mut DenseSlotMap<String, DefaultDenseSlotMapIndex>,
-    ) -> DefaultDenseSlotMapIndex {
-        let mut leaked = DefaultDenseSlotMapIndex::invalid();
+        map: &mut DenseSlotMap<String, DefaultSlotMapIndex>,
+    ) -> DefaultSlotMapIndex {
+        let mut leaked = DefaultSlotMapIndex::invalid();
         let result = map.insert_with_index(|index| {
             leaked = *index;
             Err::<String, ()>(())
@@ -585,7 +528,7 @@ mod tests {
 
     #[test]
     fn failed_insert_with_index_on_fresh_slot_burns_handle() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let leaked = leak_handle_and_fail(&mut map);
         assert_eq!(map.len(), 0);
@@ -600,7 +543,7 @@ mod tests {
 
     #[test]
     fn failed_insert_with_index_on_free_slot_burns_handle() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let index0 = map.insert("item0".to_string());
         assert_eq!(map.remove(index0), Some("item0".to_string()));
@@ -615,7 +558,7 @@ mod tests {
         // the free slot is still reused, but with a version the callback never saw
         assert_eq!(
             index,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 0,
                 version: 5
             }
@@ -627,9 +570,9 @@ mod tests {
 
     #[test]
     fn panicking_insert_with_index_burns_handle() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
-        let mut leaked = DefaultDenseSlotMapIndex::invalid();
+        let mut leaked = DefaultSlotMapIndex::invalid();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = map.insert_with_index(|index| -> Result<String, ()> {
                 leaked = *index;
@@ -646,12 +589,12 @@ mod tests {
 
     #[test]
     fn slot_is_retired_before_version_overflow() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
         let _index0 = map.insert("item0".to_string());
 
         // fast-forward slot 0 to the last version that may still be reused
         map.slots[0].version = MAX_REUSABLE_RELEASED_VERSION - 1;
-        let index = DefaultDenseSlotMapIndex {
+        let index = DefaultSlotMapIndex {
             index: 0,
             version: MAX_REUSABLE_RELEASED_VERSION - 1,
         };
@@ -660,7 +603,7 @@ mod tests {
         let index = map.insert("reused".to_string());
         assert_eq!(
             index,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 0,
                 version: MAX_REUSABLE_RELEASED_VERSION + 1
             }
@@ -671,7 +614,7 @@ mod tests {
         let index = map.insert("fresh".to_string());
         assert_eq!(
             index,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 1,
                 version: 1
             }
@@ -681,12 +624,12 @@ mod tests {
 
     #[test]
     fn failed_insert_with_index_retires_slot_near_overflow() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
         let _index0 = map.insert("item0".to_string());
 
         // slot 0 is free with the highest reusable version
         map.slots[0].version = MAX_REUSABLE_RELEASED_VERSION - 1;
-        let index = DefaultDenseSlotMapIndex {
+        let index = DefaultSlotMapIndex {
             index: 0,
             version: MAX_REUSABLE_RELEASED_VERSION - 1,
         };
@@ -699,7 +642,7 @@ mod tests {
         let index = map.insert("fresh".to_string());
         assert_eq!(
             index,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 1,
                 version: 1
             }
@@ -709,7 +652,7 @@ mod tests {
 
     #[test]
     fn iterate_ref_on_empty() {
-        let map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
         let mut counter = 0;
         for _ in map.iter() {
             counter += 1;
@@ -719,7 +662,7 @@ mod tests {
 
     #[test]
     fn iterate_mut_on_empty() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
         let mut counter = 0;
         for _ in map.iter_mut() {
             counter += 1;
@@ -729,7 +672,7 @@ mod tests {
 
     #[test]
     fn iterate_ref() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let _index0 = map.insert("item0".to_string());
         let index1 = map.insert("item1".to_string());
@@ -781,7 +724,7 @@ mod tests {
 
     #[test]
     fn iterate_mut() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let index0 = map.insert("item0".to_string());
         let index1 = map.insert("item1".to_string());
@@ -838,7 +781,7 @@ mod tests {
 
     #[test]
     fn remove_moves_last_object_into_the_gap() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let index0 = map.insert("item0".to_string());
         let index1 = map.insert("item1".to_string());
@@ -866,7 +809,7 @@ mod tests {
 
     #[test]
     fn remove_with_position_returns_the_freed_position() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let index0 = map.insert("item0".to_string());
         let index1 = map.insert("item1".to_string());
@@ -889,7 +832,7 @@ mod tests {
 
     #[test]
     fn position_of_and_index_at_follow_iteration_order() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
         assert_eq!(map.index_at(0), None);
 
         let index0 = map.insert("item0".to_string());
@@ -913,14 +856,14 @@ mod tests {
 
     #[test]
     fn iter_with_index_on_empty() {
-        let map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         assert_eq!(map.iter_with_index().count(), 0);
     }
 
     #[test]
     fn iter_with_index_returns_current_handles_in_iter_order() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let index0 = map.insert("item0".to_string());
         let index1 = map.insert("item1".to_string());
@@ -949,7 +892,7 @@ mod tests {
 
     #[test]
     fn retain_on_empty() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         map.retain(|_| panic!("called on an empty map"));
         assert!(map.is_empty());
@@ -957,7 +900,7 @@ mod tests {
 
     #[test]
     fn retain_calls_keep_once_per_object() {
-        let mut map = DenseSlotMap::<u32, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<u32, DefaultSlotMapIndex>::new();
         let indices: Vec<_> = (0..100).map(|value| map.insert(value)).collect();
 
         // removes runs of consecutive objects, including the last one
@@ -987,7 +930,7 @@ mod tests {
 
     #[test]
     fn retain_frees_slots_for_reuse() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let index0 = map.insert("item0".to_string());
         let _index1 = map.insert("item1".to_string());
@@ -1003,7 +946,7 @@ mod tests {
 
     #[test]
     fn drain_on_empty() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let items: Vec<_> = map.drain().collect();
 
@@ -1013,7 +956,7 @@ mod tests {
 
     #[test]
     fn drain_returns_all_items_and_empties_map() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let _index0 = map.insert("item0".to_string());
         let index1 = map.insert("item1".to_string());
@@ -1041,7 +984,7 @@ mod tests {
 
     #[test]
     fn map_is_reusable_after_drain() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let _index0 = map.insert("item0".to_string());
         let _index1 = map.insert("item1".to_string());
@@ -1056,7 +999,7 @@ mod tests {
         // the slot is reused with a new version
         assert_eq!(
             index,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 0,
                 version: 3
             }
@@ -1065,7 +1008,7 @@ mod tests {
 
     #[test]
     fn indices_from_before_drain_stay_stale() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
 
         let index0 = map.insert("item0".to_string());
         let index1 = map.insert("item1".to_string());
@@ -1082,8 +1025,8 @@ mod tests {
     }
 
     fn assert_same_state<A, B>(
-        a: &DenseSlotMap<A, DefaultDenseSlotMapIndex>,
-        b: &DenseSlotMap<B, DefaultDenseSlotMapIndex>,
+        a: &DenseSlotMap<A, DefaultSlotMapIndex>,
+        b: &DenseSlotMap<B, DefaultSlotMapIndex>,
     ) {
         let slots = |slots: &[Slot]| {
             slots
@@ -1107,8 +1050,8 @@ mod tests {
     #[test]
     fn same_operations_give_same_indices_for_different_object_types() {
         let mut rng = fastrand::Rng::with_seed(0x5107);
-        let mut a = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
-        let mut b = DenseSlotMap::<(), DefaultDenseSlotMapIndex>::with_capacity(16);
+        let mut a = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
+        let mut b = DenseSlotMap::<(), DefaultSlotMapIndex>::with_capacity(16);
         let mut issued = Vec::new();
 
         for step in 0..5000 {
@@ -1152,7 +1095,7 @@ mod tests {
 
     #[test]
     fn drain_retires_slots_near_version_overflow() {
-        let mut map = DenseSlotMap::<String, DefaultDenseSlotMapIndex>::new();
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
         let _index0 = map.insert("item0".to_string());
 
         // slot 0 is live with the highest version that may still be freed for reuse
@@ -1163,7 +1106,7 @@ mod tests {
         let index = map.insert("fresh".to_string());
         assert_eq!(
             index,
-            DefaultDenseSlotMapIndex {
+            DefaultSlotMapIndex {
                 index: 1,
                 version: 1
             }

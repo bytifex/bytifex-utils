@@ -69,7 +69,7 @@ impl<T> Clone for ReceiverSubscription<T> {
     }
 }
 
-crate::dense_slot_map_index!(struct ReceiverSubscriptionIndex);
+crate::slot_map_index!(struct ReceiverSubscriptionIndex);
 
 struct ReceiverSubscriptionList<T> {
     subscriptions: ArcMutex<DenseSlotMap<ReceiverSubscription<T>, ReceiverSubscriptionIndex>>,

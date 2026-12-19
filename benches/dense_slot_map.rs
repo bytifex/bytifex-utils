@@ -7,9 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytifex_utils::containers::dense_slot_map::{DefaultDenseSlotMapIndex, DenseSlotMap};
+use bytifex_utils::containers::{dense_slot_map::DenseSlotMap, slot_map::DefaultSlotMapIndex};
 
-type Map = DenseSlotMap<u64, DefaultDenseSlotMapIndex>;
+type Map = DenseSlotMap<u64, DefaultSlotMapIndex>;
 
 const N: usize = 100_000;
 const RUNS: usize = 31;
