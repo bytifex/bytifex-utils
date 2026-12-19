@@ -2,7 +2,9 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::mem::DropGuard;
 
-use crate::containers::slot_map::{DefaultSlotMapIndex, SlotMapIndex};
+use crate::containers::slot_map::{
+    DefaultSlotMapIndex, MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex,
+};
 
 // The old name of `SlotMapIndex`. It has no `#[deprecated]` because rustc does not report uses
 // of a deprecated re-export, and a trait has no other kind of alias.
@@ -24,14 +26,6 @@ struct Slot {
     /// Position of the object in `values`; meaningful only while the slot is live (odd version).
     dense_index: usize,
 }
-
-/// The largest version a free slot may have and still be reused.
-///
-/// Live objects have odd versions, free slots even ones. Reusing a free slot issues
-/// `version + 1` and releasing it again gives `version + 2`, which must not overflow: a wrapped
-/// version would eventually repeat an old one, letting a stale handle match a recycled slot
-/// (ABA). Slots past this limit are retired, i.e. never reused.
-const MAX_REUSABLE_RELEASED_VERSION: isize = isize::MAX - 3;
 
 /// Stores its objects densely in one `Vec`, so iteration never skips gaps.
 ///

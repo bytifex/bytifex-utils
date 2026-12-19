@@ -69,3 +69,11 @@ impl DefaultSlotMapIndex {
         id
     }
 }
+
+/// The largest version a free slot may have and still be reused.
+///
+/// Live objects have odd versions, free slots even ones. Reusing a free slot issues
+/// `version + 1` and releasing it again gives `version + 2`, which must not overflow: a wrapped
+/// version would eventually repeat an old one, letting a stale handle match a recycled slot
+/// (ABA). Slots past this limit are retired, i.e. never reused.
+pub(crate) const MAX_REUSABLE_RELEASED_VERSION: isize = isize::MAX - 3;
