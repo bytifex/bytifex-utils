@@ -32,13 +32,16 @@ impl Iterator for SetBits {
 ///
 /// Up to `CACHE_SIZE` of its lowest slots are kept in a cache, where adding a slot and taking
 /// the lowest one take a few steps. The other slots have a bit each in a bitmap. Summary levels
-/// above the bits make finding the lowest slot of the bitmap take one step per level, however
-/// many slots there are.
+/// above the bits make finding the lowest slot of the bitmap take at most one step per level,
+/// however many slots there are.
 pub(crate) struct FreeSlots<const CACHE_SIZE: usize> {
     /// Bit `i` of a level is bit `i % 64` of its word `i / 64`. Bit `i` of `levels[0]` is set
     /// if slot `i` is in the bitmap, and bit `i` of `levels[n + 1]` is set if word `i` of
     /// `levels[n]` is not zero. The last level has one word.
     levels: Vec<Vec<u64>>,
+    /// No word of `levels[0]` before this one has a set bit. The lowest slot of the bitmap is
+    /// in this word most of the time, and then finding it does not walk the levels.
+    first_word: usize,
     /// The slots are `0..slot_count`; the bits past them are not set.
     slot_count: usize,
     /// The cached slots are `cache[..cache_len]`, highest first. Each of them is lower than
@@ -51,6 +54,7 @@ impl<const CACHE_SIZE: usize> FreeSlots<CACHE_SIZE> {
     pub(crate) fn with_capacity(slot_count: usize) -> Self {
         let mut free_slots = FreeSlots {
             levels: Vec::new(),
+            first_word: 0,
             slot_count: 0,
             cache: [0; CACHE_SIZE],
             cache_len: 0,
@@ -103,13 +107,12 @@ impl<const CACHE_SIZE: usize> FreeSlots<CACHE_SIZE> {
         }
 
         if self.cache_len == 0 {
-            let Some(lowest) = self.lowest_in_bitmap() else {
+            // the cache needs a slot to compare `index` with: the lowest one of the bitmap
+            let Some(lowest) = self.take_lowest_from_bitmap() else {
                 self.cache[0] = index;
                 self.cache_len = 1;
                 return;
             };
-            // the cache needs a slot to compare `index` with: the lowest one of the bitmap
-            self.remove_from_bitmap(lowest);
             self.cache[0] = lowest;
             self.cache_len = 1;
         }
@@ -156,13 +159,11 @@ impl<const CACHE_SIZE: usize> FreeSlots<CACHE_SIZE> {
             return Some(self.cache[last]);
         }
 
-        let lowest = self.lowest_in_bitmap()?;
-        self.remove_from_bitmap(lowest);
-
-        Some(lowest)
+        self.take_lowest_from_bitmap()
     }
 
     fn insert_into_bitmap(&mut self, mut index: usize) {
+        self.first_word = self.first_word.min(index / WORD_BITS);
         for words in &mut self.levels {
             let word = &mut words[index / WORD_BITS];
             let was_zero = *word == 0;
@@ -175,7 +176,12 @@ impl<const CACHE_SIZE: usize> FreeSlots<CACHE_SIZE> {
         }
     }
 
-    fn remove_from_bitmap(&mut self, mut index: usize) {
+    fn take_lowest_from_bitmap(&mut self) -> Option<usize> {
+        let lowest = self.lowest_in_bitmap()?;
+        // the words before the one of the lowest slot are zero
+        self.first_word = lowest / WORD_BITS;
+
+        let mut index = lowest;
         for words in &mut self.levels {
             let word = &mut words[index / WORD_BITS];
             *word &= !(1 << (index % WORD_BITS));
@@ -185,9 +191,17 @@ impl<const CACHE_SIZE: usize> FreeSlots<CACHE_SIZE> {
             }
             index /= WORD_BITS;
         }
+
+        Some(lowest)
     }
 
     fn lowest_in_bitmap(&self) -> Option<usize> {
+        if let Some(&word) = self.words().get(self.first_word)
+            && word != 0
+        {
+            return Some(self.first_word * WORD_BITS + word.trailing_zeros() as usize);
+        }
+
         let mut index = 0;
         for words in self.levels.iter().rev() {
             // only the word of the last level can be zero: every other word is reached through
@@ -350,6 +364,8 @@ mod tests {
 
             assert_eq!(free_slots.lowest(), model.first().copied());
             assert!(free_slots.cache_len <= CACHE_SIZE);
+            let words_before_first = &free_slots.words()[..free_slots.first_word];
+            assert!(words_before_first.iter().all(|&word| word == 0));
             if step % 500 == 0 {
                 check_maybe_occupied(&free_slots, &model);
             }
@@ -412,6 +428,35 @@ mod tests {
         free_slots.insert(0);
         assert_eq!(free_slots.lowest(), Some(0));
         assert_eq!(free_slots.maybe_occupied().next(), None);
+    }
+
+    #[test]
+    fn first_word_follows_the_lowest_slot_of_the_bitmap() {
+        let mut free_slots = FreeSlots::<0>::with_capacity(0);
+        for _ in 0..300 {
+            free_slots.add_slot();
+        }
+
+        for index in [200, 250, 70] {
+            free_slots.insert(index);
+        }
+        // words 0 and 2 have no slot, so 70 and 200 are found through the levels
+        assert_eq!(free_slots.first_word, 0);
+        assert_eq!(free_slots.take_lowest(), Some(70));
+        assert_eq!(free_slots.first_word, 1);
+        assert_eq!(free_slots.lowest(), Some(200));
+        assert_eq!(free_slots.take_lowest(), Some(200));
+        assert_eq!(free_slots.first_word, 3);
+        // 250 is in the first word
+        assert_eq!(free_slots.lowest(), Some(250));
+        assert_eq!(free_slots.take_lowest(), Some(250));
+        assert_eq!(free_slots.first_word, 3);
+        assert_eq!(free_slots.take_lowest(), None);
+
+        // a slot before the first word moves it back
+        free_slots.insert(5);
+        assert_eq!(free_slots.first_word, 0);
+        assert_eq!(free_slots.take_lowest(), Some(5));
     }
 
     #[test]
