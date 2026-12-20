@@ -64,14 +64,14 @@ pub trait SlotMap: Default {
     }
 }
 
-/// Implements [`SlotMap`] for the map type `$map<T, IndexType, FREE_QUEUE_SIZE>` by calling its
+/// Implements [`SlotMap`] for the map type `$map<T, IndexType, FREE_CACHE_SIZE>` by calling its
 /// inherent methods, which have the names and signatures of the trait's.
 macro_rules! impl_slot_map {
     ($map:ident) => {
         // In every body, the call resolves to the inherent method: inherent methods take
         // precedence over trait methods of the same name.
-        impl<T, IndexType, const FREE_QUEUE_SIZE: usize> $crate::containers::slot_map::SlotMap
-            for $map<T, IndexType, FREE_QUEUE_SIZE>
+        impl<T, IndexType, const FREE_CACHE_SIZE: usize> $crate::containers::slot_map::SlotMap
+            for $map<T, IndexType, FREE_CACHE_SIZE>
         where
             IndexType: $crate::containers::slot_map::SlotMapIndex,
         {

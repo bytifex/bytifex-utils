@@ -35,10 +35,10 @@ struct Slot {
 /// # Deterministic indices
 ///
 /// Indices and iteration order depend only on the sequence of operations, never on the objects,
-/// their type, the initial capacity or the size of the free slot queue. If the same operations are applied to two maps, even
-/// ones with different object types, they return the same indices and iterate in the same
-/// order. An index from one map can then be used with the other, e.g. to keep the columns of a
-/// struct-of-arrays in separate maps.
+/// their type, the initial capacity or the size of the free slot cache. If the same operations
+/// are applied to two maps, even ones with different object types, they return the same indices
+/// and iterate in the same order. An index from one map can then be used with the other, e.g.
+/// to keep the columns of a struct-of-arrays in separate maps.
 ///
 /// "The same operations" means the same calls in the same order, with the same indices, and
 /// the same outcomes where the caller decides them: whether an
@@ -46,32 +46,32 @@ struct Slot {
 /// what each [`retain`](Self::retain) call to `keep` returns (`keep` visits objects in
 /// iteration order, so the n-th calls of both maps visit corresponding objects).
 ///
-/// # Free slot queue
+/// # Free slot cache
 ///
-/// Up to `FREE_QUEUE_SIZE` of the lowest free slots wait in a queue, from which they are reused
-/// in fewer steps than the other free slots. Removing one object and inserting another, again
-/// and again, uses the queue only. A longer queue also serves longer runs of removals that are
-/// followed by as many insertions, and takes `FREE_QUEUE_SIZE` more machine words in the map;
-/// `0` turns the queue off. The size does not change the indices the map returns.
-pub struct DenseSlotMap<T, IndexType: SlotMapIndex, const FREE_QUEUE_SIZE: usize = 16> {
+/// Up to `FREE_CACHE_SIZE` of the lowest free slots are kept in a cache, from which they are
+/// reused in fewer steps than the other free slots. Removing one object and inserting another,
+/// again and again, uses the cache only. A larger cache also serves longer runs of removals
+/// that are followed by as many insertions, and takes `FREE_CACHE_SIZE` more machine words in
+/// the map; `0` turns the cache off. The size does not change the indices the map returns.
+pub struct DenseSlotMap<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize = 16> {
     values: Vec<T>,
     /// `dense_to_slot[i]` is the slot of `values[i]`.
     dense_to_slot: Vec<usize>,
     slots: Vec<Slot>,
-    free_slots: FreeSlots<FREE_QUEUE_SIZE>,
+    free_slots: FreeSlots<FREE_CACHE_SIZE>,
     _marker: std::marker::PhantomData<IndexType>,
 }
 
-impl<T, IndexType: SlotMapIndex, const FREE_QUEUE_SIZE: usize> Default
-    for DenseSlotMap<T, IndexType, FREE_QUEUE_SIZE>
+impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize> Default
+    for DenseSlotMap<T, IndexType, FREE_CACHE_SIZE>
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T, IndexType: SlotMapIndex, const FREE_QUEUE_SIZE: usize>
-    DenseSlotMap<T, IndexType, FREE_QUEUE_SIZE>
+impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
+    DenseSlotMap<T, IndexType, FREE_CACHE_SIZE>
 {
     pub fn new() -> Self {
         DenseSlotMap {
@@ -1033,9 +1033,9 @@ mod tests {
         assert_eq!(map.len(), 2);
     }
 
-    fn assert_same_state<A, B, const B_FREE_QUEUE_SIZE: usize>(
+    fn assert_same_state<A, B, const B_FREE_CACHE_SIZE: usize>(
         a: &DenseSlotMap<A, DefaultSlotMapIndex>,
-        b: &DenseSlotMap<B, DefaultSlotMapIndex, B_FREE_QUEUE_SIZE>,
+        b: &DenseSlotMap<B, DefaultSlotMapIndex, B_FREE_CACHE_SIZE>,
     ) {
         let slots = |slots: &[Slot]| {
             slots
@@ -1057,7 +1057,7 @@ mod tests {
     fn same_operations_give_same_indices_for_different_object_types() {
         let mut rng = fastrand::Rng::with_seed(0x5107);
         let mut a = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
-        // another object type, capacity and free slot queue size
+        // another object type, capacity and free slot cache size
         let mut b = DenseSlotMap::<(), DefaultSlotMapIndex, 2>::with_capacity(16);
         let mut issued = Vec::new();
 

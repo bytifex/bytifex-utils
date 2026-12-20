@@ -10,7 +10,9 @@ Write a benchmark for SboVec, compare it with Vec
 
 # DenseSlotMap and SparseSlotMap follow ups
 
-Fix this: insert_with_index is slightly slower on SparseSlotMap (48 against 44 ns), because a fresh slot is marked free and then taken again.
+(DONE) Fix this: insert_with_index is slightly slower on SparseSlotMap (48 against 44 ns), because a fresh slot is marked free and then taken again.
+
+(DONE) Rename queue to cache in free_slots and in all related types, variable names, etc.
 
 Use a fast path for bitmap words with no free slot in SparseSlotMap
 

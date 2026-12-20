@@ -67,7 +67,7 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
         // stops before the free slots that may follow the last occupied one
         while self.remaining > 0 {
             let index = self.maybe_occupied.next()?;
-            // the others are queued free slots and retired ones
+            // the others are cached free slots and retired ones
             if let Some((version, value)) = self.slots.value_at(index) {
                 self.remaining -= 1;
                 return Some((DefaultSlotMapIndex { index, version }, value));
@@ -91,10 +91,10 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
 ///
 /// An insertion reuses the free slot with the lowest index, and adds a slot only if none is
 /// free. Indices and iteration order therefore depend only on the sequence of operations, never
-/// on the objects, their type, the initial capacity or the size of the free slot queue. If the same operations are applied to
-/// two maps, even ones with different object types, they return the same indices and iterate
-/// in the same order. An index from one map can then be used with the other, e.g. to keep the
-/// columns of a struct-of-arrays in separate maps.
+/// on the objects, their type, the initial capacity or the size of the free slot cache. If the
+/// same operations are applied to two maps, even ones with different object types, they return
+/// the same indices and iterate in the same order. An index from one map can then be used with
+/// the other, e.g. to keep the columns of a struct-of-arrays in separate maps.
 ///
 /// "The same operations" means the same calls in the same order, with the same indices, and
 /// the same outcomes where the caller decides them: whether an
@@ -102,31 +102,31 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
 /// what each [`retain`](Self::retain) call to `keep` returns (`keep` visits objects in
 /// iteration order, so the n-th calls of both maps visit corresponding objects).
 ///
-/// # Free slot queue
+/// # Free slot cache
 ///
-/// Up to `FREE_QUEUE_SIZE` of the lowest free slots wait in a queue, from which they are reused
-/// in fewer steps than the other free slots. Removing one object and inserting another, again
-/// and again, uses the queue only. A longer queue also serves longer runs of removals that are
-/// followed by as many insertions, and takes `FREE_QUEUE_SIZE` more machine words in the map;
-/// `0` turns the queue off. The size does not change the indices the map returns.
-pub struct SparseSlotMap<T, IndexType, const FREE_QUEUE_SIZE: usize = 16> {
+/// Up to `FREE_CACHE_SIZE` of the lowest free slots are kept in a cache, from which they are
+/// reused in fewer steps than the other free slots. Removing one object and inserting another,
+/// again and again, uses the cache only. A larger cache also serves longer runs of removals
+/// that are followed by as many insertions, and takes `FREE_CACHE_SIZE` more machine words in
+/// the map; `0` turns the cache off. The size does not change the indices the map returns.
+pub struct SparseSlotMap<T, IndexType, const FREE_CACHE_SIZE: usize = 16> {
     slots: Vec<Slot<T>>,
-    free_slots: FreeSlots<FREE_QUEUE_SIZE>,
+    free_slots: FreeSlots<FREE_CACHE_SIZE>,
     /// The number of occupied slots.
     len: usize,
     _marker: std::marker::PhantomData<IndexType>,
 }
 
-impl<T, IndexType: SlotMapIndex, const FREE_QUEUE_SIZE: usize> Default
-    for SparseSlotMap<T, IndexType, FREE_QUEUE_SIZE>
+impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize> Default
+    for SparseSlotMap<T, IndexType, FREE_CACHE_SIZE>
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T, IndexType: SlotMapIndex, const FREE_QUEUE_SIZE: usize>
-    SparseSlotMap<T, IndexType, FREE_QUEUE_SIZE>
+impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
+    SparseSlotMap<T, IndexType, FREE_CACHE_SIZE>
 {
     pub fn new() -> Self {
         Self::with_capacity(0)
@@ -329,7 +329,7 @@ impl<T, IndexType: SlotMapIndex, const FREE_QUEUE_SIZE: usize>
         for word_index in 0..self.free_slots.word_count() {
             // the slots of the word are read before any of them is freed
             for index in self.free_slots.maybe_occupied_in_word(word_index) {
-                // a slot without an object is a queued free slot or a retired one
+                // a slot without an object is a cached free slot or a retired one
                 if self.slots[index].value.as_ref().is_none_or(&mut keep) {
                     continue;
                 }
@@ -876,7 +876,7 @@ mod tests {
     }
 
     /// Applies random operations to a map, to a second map with another object type, capacity
-    /// and free slot queue size, and to a model of what the slots should hold.
+    /// and free slot cache size, and to a model of what the slots should hold.
     #[test]
     fn random_operations_match_a_model() {
         let mut rng = fastrand::Rng::with_seed(0x5107);

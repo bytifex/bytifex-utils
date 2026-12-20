@@ -30,30 +30,30 @@ impl Iterator for SetBits {
 
 /// The set of the free slots that may be reused.
 ///
-/// Up to `QUEUE_SIZE` of its lowest slots wait in a queue, where adding a slot and taking the
-/// lowest one take a few steps. The other slots have a bit each in a bitmap. Summary levels
+/// Up to `CACHE_SIZE` of its lowest slots are kept in a cache, where adding a slot and taking
+/// the lowest one take a few steps. The other slots have a bit each in a bitmap. Summary levels
 /// above the bits make finding the lowest slot of the bitmap take one step per level, however
 /// many slots there are.
-pub(crate) struct FreeSlots<const QUEUE_SIZE: usize> {
+pub(crate) struct FreeSlots<const CACHE_SIZE: usize> {
     /// Bit `i` of a level is bit `i % 64` of its word `i / 64`. Bit `i` of `levels[0]` is set
     /// if slot `i` is in the bitmap, and bit `i` of `levels[n + 1]` is set if word `i` of
     /// `levels[n]` is not zero. The last level has one word.
     levels: Vec<Vec<u64>>,
     /// The slots are `0..slot_count`; the bits past them are not set.
     slot_count: usize,
-    /// The queued slots are `queue[..queue_len]`, highest first. Each of them is lower than
+    /// The cached slots are `cache[..cache_len]`, highest first. Each of them is lower than
     /// every slot in the bitmap.
-    queue: [usize; QUEUE_SIZE],
-    queue_len: usize,
+    cache: [usize; CACHE_SIZE],
+    cache_len: usize,
 }
 
-impl<const QUEUE_SIZE: usize> FreeSlots<QUEUE_SIZE> {
+impl<const CACHE_SIZE: usize> FreeSlots<CACHE_SIZE> {
     pub(crate) fn with_capacity(slot_count: usize) -> Self {
         let mut free_slots = FreeSlots {
             levels: Vec::new(),
             slot_count: 0,
-            queue: [0; QUEUE_SIZE],
-            queue_len: 0,
+            cache: [0; CACHE_SIZE],
+            cache_len: 0,
         };
         free_slots.cover(slot_count);
 
@@ -98,44 +98,44 @@ impl<const QUEUE_SIZE: usize> FreeSlots<QUEUE_SIZE> {
 
     /// Adds the slot `index`, which must not be in the set.
     pub(crate) fn insert(&mut self, index: usize) {
-        if QUEUE_SIZE == 0 {
+        if CACHE_SIZE == 0 {
             return self.insert_into_bitmap(index);
         }
 
-        if self.queue_len == 0 {
+        if self.cache_len == 0 {
             let Some(lowest) = self.lowest_in_bitmap() else {
-                self.queue[0] = index;
-                self.queue_len = 1;
+                self.cache[0] = index;
+                self.cache_len = 1;
                 return;
             };
-            // the queue needs a slot to compare `index` with: the lowest one of the bitmap
+            // the cache needs a slot to compare `index` with: the lowest one of the bitmap
             self.remove_from_bitmap(lowest);
-            self.queue[0] = lowest;
-            self.queue_len = 1;
+            self.cache[0] = lowest;
+            self.cache_len = 1;
         }
 
-        let highest = self.queue[0];
+        let highest = self.cache[0];
         if index < highest {
-            if self.queue_len == QUEUE_SIZE {
-                // the highest queued slot makes room; it is lower than every slot in the bitmap
+            if self.cache_len == CACHE_SIZE {
+                // the highest cached slot makes room; it is lower than every slot in the bitmap
                 self.insert_into_bitmap(highest);
-                self.queue.copy_within(1.., 0);
-                self.queue_len -= 1;
+                self.cache.copy_within(1.., 0);
+                self.cache_len -= 1;
             }
 
-            // keeps the queue sorted; a slot lower than every queued one moves none of them
-            let mut position = self.queue_len;
-            while position > 0 && self.queue[position - 1] < index {
-                self.queue[position] = self.queue[position - 1];
+            // keeps the cache sorted; a slot lower than every cached one moves none of them
+            let mut position = self.cache_len;
+            while position > 0 && self.cache[position - 1] < index {
+                self.cache[position] = self.cache[position - 1];
                 position -= 1;
             }
-            self.queue[position] = index;
-            self.queue_len += 1;
-        } else if self.queue_len < QUEUE_SIZE && self.bitmap_is_empty() {
-            // higher than every queued slot, and the bitmap has no slot that could be lower
-            self.queue.copy_within(..self.queue_len, 1);
-            self.queue[0] = index;
-            self.queue_len += 1;
+            self.cache[position] = index;
+            self.cache_len += 1;
+        } else if self.cache_len < CACHE_SIZE && self.bitmap_is_empty() {
+            // higher than every cached slot, and the bitmap has no slot that could be lower
+            self.cache.copy_within(..self.cache_len, 1);
+            self.cache[0] = index;
+            self.cache_len += 1;
         } else {
             self.insert_into_bitmap(index);
         }
@@ -143,17 +143,17 @@ impl<const QUEUE_SIZE: usize> FreeSlots<QUEUE_SIZE> {
 
     /// Returns the lowest slot of the set.
     pub(crate) fn lowest(&self) -> Option<usize> {
-        match self.queue_len.checked_sub(1) {
-            Some(last) => Some(self.queue[last]),
+        match self.cache_len.checked_sub(1) {
+            Some(last) => Some(self.cache[last]),
             None => self.lowest_in_bitmap(),
         }
     }
 
     /// Removes the lowest slot of the set and returns it.
     pub(crate) fn take_lowest(&mut self) -> Option<usize> {
-        if let Some(last) = self.queue_len.checked_sub(1) {
-            self.queue_len = last;
-            return Some(self.queue[last]);
+        if let Some(last) = self.cache_len.checked_sub(1) {
+            self.cache_len = last;
+            return Some(self.cache[last]);
         }
 
         let lowest = self.lowest_in_bitmap()?;
@@ -217,7 +217,7 @@ impl<const QUEUE_SIZE: usize> FreeSlots<QUEUE_SIZE> {
     }
 
     /// Returns the slots of word `word_index` that may be occupied, lowest first: every slot
-    /// that is not in the set, and the queued ones.
+    /// that is not in the set, and the cached ones.
     ///
     /// `word_index` must be less than [`word_count`](Self::word_count).
     pub(crate) fn maybe_occupied_in_word(&self, word_index: usize) -> SetBits {
@@ -225,7 +225,7 @@ impl<const QUEUE_SIZE: usize> FreeSlots<QUEUE_SIZE> {
     }
 
     /// Returns the slots that may be occupied, lowest first: every slot that is not in the
-    /// set, and the queued ones.
+    /// set, and the cached ones.
     pub(crate) fn maybe_occupied(&self) -> MaybeOccupiedSlots<'_> {
         MaybeOccupiedSlots {
             words: self.words()[..self.word_count()].iter().enumerate(),
@@ -283,10 +283,10 @@ mod tests {
 
     use super::*;
 
-    /// Applies random operations to a set with the given queue size and to a model of it.
-    fn check_against_a_model<const QUEUE_SIZE: usize>() {
+    /// Applies random operations to a set with the given cache size and to a model of it.
+    fn check_against_a_model<const CACHE_SIZE: usize>() {
         let mut rng = fastrand::Rng::with_seed(0xf5ee);
-        let mut free_slots = FreeSlots::<QUEUE_SIZE>::with_capacity(0);
+        let mut free_slots = FreeSlots::<CACHE_SIZE>::with_capacity(0);
         let mut model = BTreeSet::new();
         assert_eq!(free_slots.lowest(), None);
         assert_eq!(free_slots.take_lowest(), None);
@@ -304,7 +304,7 @@ mod tests {
                 }
                 650..950 => assert_eq!(free_slots.take_lowest(), model.pop_first()),
                 950..955 => {
-                    // empties the queue, and the bitmap from its low end
+                    // empties the cache, and the bitmap from its low end
                     for _ in 0..rng.usize(..400) {
                         assert_eq!(free_slots.take_lowest(), model.pop_first());
                     }
@@ -313,7 +313,7 @@ mod tests {
             }
 
             assert_eq!(free_slots.lowest(), model.first().copied());
-            assert!(free_slots.queue_len <= QUEUE_SIZE);
+            assert!(free_slots.cache_len <= CACHE_SIZE);
             if step % 500 == 0 {
                 check_maybe_occupied(&free_slots, &model);
             }
@@ -322,14 +322,14 @@ mod tests {
         assert_eq!(free_slots.levels.len(), 3);
     }
 
-    fn check_maybe_occupied<const QUEUE_SIZE: usize>(
-        free_slots: &FreeSlots<QUEUE_SIZE>,
+    fn check_maybe_occupied<const CACHE_SIZE: usize>(
+        free_slots: &FreeSlots<CACHE_SIZE>,
         model: &BTreeSet<usize>,
     ) {
-        // the slots that are not free, and the queued ones, which are the lowest free ones
+        // the slots that are not free, and the cached ones, which are the lowest free ones
         let mut expected: Vec<usize> = (0..free_slots.slot_count)
             .filter(|index| !model.contains(index))
-            .chain(model.iter().copied().take(free_slots.queue_len))
+            .chain(model.iter().copied().take(free_slots.cache_len))
             .collect();
         expected.sort_unstable();
 
@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn free_slots_match_a_model_with_every_queue_size() {
+    fn free_slots_match_a_model_with_every_cache_size() {
         check_against_a_model::<0>();
         check_against_a_model::<1>();
         check_against_a_model::<2>();
@@ -362,18 +362,18 @@ mod tests {
     }
 
     #[test]
-    fn queue_takes_the_lowest_slots() {
+    fn cache_takes_the_lowest_slots() {
         let mut free_slots = FreeSlots::<2>::with_capacity(0);
         for _ in 0..10 {
             free_slots.add_slot();
         }
 
-        // 5 and 7 are queued; 3 pushes 7 out, and 9 is higher than the queued ones
+        // 5 and 7 are cached; 3 pushes 7 out, and 9 is higher than the cached ones
         for index in [5, 7, 3, 9] {
             free_slots.insert(index);
         }
-        assert_eq!(free_slots.queue[..free_slots.queue_len], [5, 3]);
-        // the queued slots count as slots that may be occupied
+        assert_eq!(free_slots.cache[..free_slots.cache_len], [5, 3]);
+        // the cached slots count as slots that may be occupied
         let maybe_occupied: Vec<_> = free_slots.maybe_occupied().collect();
         assert_eq!(maybe_occupied, vec![0, 1, 2, 3, 4, 5, 6, 8]);
 
