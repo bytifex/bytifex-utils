@@ -1,7 +1,7 @@
 use std::mem::DropGuard;
 
 use crate::containers::{
-    free_slots::{FreeSlots, MaybeOccupiedSlots, MaybeOccupiedWord},
+    free_slots::{FreeSlots, MaybeOccupiedSlots, MaybeOccupiedWord, SetBits},
     slot_map::{DefaultSlotMapIndex, MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex},
 };
 
@@ -414,17 +414,15 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
 
     /// Removes all objects and returns them as an iterator, in iteration order. Indices from
     /// before the drain no longer refer to an object, as after [`remove`](Self::remove).
-    pub fn drain(&mut self) -> SparseSlotMapDrain<T> {
-        let mut values = Vec::with_capacity(self.len);
-        for word_index in 0..self.free_slots.word_count() {
-            // the slots of the word are read before any of them is freed
-            for index in self.free_slots.maybe_occupied_in_word(word_index) {
-                values.extend(self.take_at(index));
-            }
-        }
-
+    ///
+    /// Each object is removed when the iterator yields it, and dropping the iterator removes
+    /// the rest. If the iterator is leaked instead (with [`std::mem::forget`]), the objects it
+    /// has not yielded stay in the map.
+    pub fn drain(&mut self) -> SparseSlotMapDrain<'_, T, IndexType, FREE_CACHE_SIZE> {
         SparseSlotMapDrain {
-            inner_iterator: values.into_iter(),
+            word_indices: 0..self.free_slots.word_count(),
+            current_word: SetBits::default(),
+            map: self,
         }
     }
 
@@ -487,19 +485,49 @@ impl<'a, T> Iterator for SparseSlotMapIterMut<'a, T> {
     }
 }
 
-pub struct SparseSlotMapDrain<T> {
-    inner_iterator: std::vec::IntoIter<T>,
+pub struct SparseSlotMapDrain<'a, T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize> {
+    map: &'a mut SparseSlotMap<T, IndexType, FREE_CACHE_SIZE>,
+    /// The bitmap words after the current one.
+    word_indices: std::ops::Range<usize>,
+    /// The slots of the current word that may be occupied and have not been visited.
+    current_word: SetBits,
 }
 
-impl<T> Iterator for SparseSlotMapDrain<T> {
+impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize> Iterator
+    for SparseSlotMapDrain<'_, T, IndexType, FREE_CACHE_SIZE>
+{
     type Item = T;
 
+    // Without the hint the function is not inlined, and each object is copied once more on
+    // its way out: twice the time for objects of 64 bytes and more.
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner_iterator.next()
+        loop {
+            if let Some(index) = self.current_word.next() {
+                // a slot without an object is a cached free slot or a retired one
+                if let Some(value) = self.map.take_at(index) {
+                    return Some(value);
+                }
+            } else {
+                let word_index = self.word_indices.next()?;
+                // the slots of the word are read before any of them is freed
+                self.current_word = self.map.free_slots.maybe_occupied_in_word(word_index);
+            }
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner_iterator.size_hint()
+        // the objects that were yielded have left the map
+        (self.map.len, Some(self.map.len))
+    }
+}
+
+impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize> Drop
+    for SparseSlotMapDrain<'_, T, IndexType, FREE_CACHE_SIZE>
+{
+    fn drop(&mut self) {
+        // removes the objects that were not yielded
+        self.for_each(drop);
     }
 }
 
@@ -988,6 +1016,40 @@ mod tests {
         assert!(map.is_empty());
         assert_eq!(map.len(), 0);
         assert_eq!(map.iter().count(), 0);
+    }
+
+    #[test]
+    fn dropping_a_started_drain_removes_the_remaining_objects() {
+        // the objects span four bitmap words
+        let (mut map, indices) = items(200);
+
+        let mut drain = map.drain();
+        assert_eq!(drain.by_ref().take(70).count(), 70);
+        assert_eq!(drain.size_hint(), (130, Some(130)));
+        drop(drain);
+
+        assert!(map.is_empty());
+        assert_eq!(map.iter().count(), 0);
+        assert!(indices.iter().all(|&index| map.get(index).is_none()));
+        assert_eq!(map.insert("new".to_string()), handle(0, 3));
+    }
+
+    #[test]
+    fn leaked_drain_keeps_the_objects_it_has_not_yielded() {
+        let (mut map, indices) = items(200);
+
+        let mut drain = map.drain();
+        assert_eq!(drain.next().as_deref(), Some("item0"));
+        assert_eq!(drain.next().as_deref(), Some("item1"));
+        std::mem::forget(drain);
+
+        assert_eq!(map.len(), 198);
+        assert_eq!(map.get(indices[1]), None);
+        assert_eq!(map.get(indices[2]).map(String::as_str), Some("item2"));
+        assert_eq!(values(&map).len(), 198);
+        assert_eq!(map.insert("new".to_string()), handle(0, 3));
+        assert_eq!(map.drain().count(), 199);
+        assert!(map.is_empty());
     }
 
     #[test]

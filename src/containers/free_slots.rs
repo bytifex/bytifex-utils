@@ -6,6 +6,7 @@ const WORD_BITS: usize = u64::BITS as usize;
 
 /// Iterates over the set bits of `bits`, lowest first, and yields `first_index` plus the
 /// position of each.
+#[derive(Default)]
 pub(crate) struct SetBits {
     bits: u64,
     first_index: usize,

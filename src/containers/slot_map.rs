@@ -55,6 +55,9 @@ pub trait SlotMap: Default {
 
     /// Removes all objects and returns them as an iterator. Indices from before the drain no
     /// longer refer to an object, as after [`remove`](Self::remove).
+    ///
+    /// A map may remove each object only when the iterator yields it. The map is empty once
+    /// the iterator has been dropped.
     fn drain(&mut self) -> impl Iterator<Item = Self::Value>;
 
     fn len(&self) -> usize;
