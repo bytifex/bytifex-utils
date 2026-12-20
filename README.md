@@ -14,7 +14,7 @@ Fix this: insert_with_index is slightly slower on SparseSlotMap (48 against 44 n
 
 Use a fast path for bitmap words with no free slot in SparseSlotMap
 
-Use a bitmap similar to SparseSlotMap in DenseSlotMap!
+(DONE) Use a bitmap similar to SparseSlotMap in DenseSlotMap!
 
 DenseSlotMap's and SparseSlotMap's iterators should provide a size hint!
 

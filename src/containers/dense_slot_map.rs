@@ -1,9 +1,8 @@
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::mem::DropGuard;
 
-use crate::containers::slot_map::{
-    DefaultSlotMapIndex, MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex,
+use crate::containers::{
+    free_slots::FreeSlots,
+    slot_map::{DefaultSlotMapIndex, MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex},
 };
 
 // The old name of `SlotMapIndex`. It has no `#[deprecated]` because rustc does not report uses
@@ -51,7 +50,7 @@ pub struct DenseSlotMap<T, IndexType: SlotMapIndex> {
     /// `dense_to_slot[i]` is the slot of `values[i]`.
     dense_to_slot: Vec<usize>,
     slots: Vec<Slot>,
-    free_slots: BinaryHeap<Reverse<usize>>,
+    free_slots: FreeSlots,
     _marker: std::marker::PhantomData<IndexType>,
 }
 
@@ -67,7 +66,7 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
             values: Vec::new(),
             dense_to_slot: Vec::new(),
             slots: Vec::new(),
-            free_slots: BinaryHeap::new(),
+            free_slots: FreeSlots::default(),
             _marker: Default::default(),
         }
     }
@@ -77,7 +76,7 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
             values: Vec::with_capacity(capacity),
             dense_to_slot: Vec::with_capacity(capacity),
             slots: Vec::with_capacity(capacity),
-            free_slots: BinaryHeap::with_capacity(capacity),
+            free_slots: FreeSlots::with_capacity(capacity),
             _marker: Default::default(),
         }
     }
@@ -85,8 +84,9 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
     pub fn insert(&mut self, value: T) -> IndexType {
         let dense_index = self.values.len();
 
-        let (index, version) = match self.free_slots.pop() {
-            Some(Reverse(index)) => {
+        let (index, version) = match self.free_slots.lowest() {
+            Some(index) => {
+                self.free_slots.remove(index);
                 let slot = &mut self.slots[index];
                 slot.version += 1;
                 slot.dense_index = dense_index;
@@ -100,6 +100,7 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
                     version,
                     dense_index,
                 });
+                self.free_slots.add_slot();
 
                 (index, version)
             }
@@ -121,15 +122,16 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
     ) -> Result<(IndexType, &T), ErrorType> {
         // Reserve a free slot. A fresh slot is pushed as a free placeholder (version 0), so both
         // cases are handled identically from here on.
-        let index = match self.free_slots.peek() {
-            Some(&Reverse(index)) => index,
+        let index = match self.free_slots.lowest() {
+            Some(index) => index,
             None => {
                 let index = self.slots.len();
                 self.slots.push(Slot {
                     version: 0,
                     dense_index: 0,
                 });
-                self.free_slots.push(Reverse(index));
+                self.free_slots.add_slot();
+                self.free_slots.insert(index);
                 index
             }
         };
@@ -143,7 +145,7 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
         let value = f(&map_index)?;
         let map = DropGuard::dismiss(guard);
 
-        map.free_slots.pop();
+        map.free_slots.remove(index);
 
         let dense_index = map.values.len();
         let slot = &mut map.slots[index];
@@ -159,17 +161,13 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
     /// Skips the next version of the free slot `index`, so the index with that version never
     /// refers to an object. The slot stays free, or is retired if it passes
     /// [`MAX_REUSABLE_RELEASED_VERSION`].
-    ///
-    /// `index` must be the top of `free_slots`.
     fn burn_reserved_slot(&mut self, index: usize) {
         let slot = &mut self.slots[index];
         // a free slot's version is even and at most MAX_REUSABLE_RELEASED_VERSION, so adding 2
         // keeps it even (free) and cannot overflow
         slot.version += 2;
         if slot.version > MAX_REUSABLE_RELEASED_VERSION {
-            // retire the slot, which is the top of `free_slots`
-            let retired = self.free_slots.pop();
-            debug_assert_eq!(retired, Some(Reverse(index)));
+            self.free_slots.remove(index);
         }
     }
 
@@ -234,7 +232,7 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
         // cannot overflow
         slot.version += 1;
         if slot.version <= MAX_REUSABLE_RELEASED_VERSION {
-            self.free_slots.push(Reverse(index));
+            self.free_slots.insert(index);
         }
     }
 
@@ -1032,10 +1030,8 @@ mod tests {
         };
         assert_eq!(slots(&a.slots), slots(&b.slots));
         assert_eq!(a.dense_to_slot, b.dense_to_slot);
-        assert_eq!(
-            a.free_slots.clone().into_sorted_vec(),
-            b.free_slots.clone().into_sorted_vec()
-        );
+        // the slots are the same, so the same ones are free if the same ones are not
+        assert!(a.free_slots.not_free().eq(b.free_slots.not_free()));
         assert!(
             a.iter_with_index()
                 .map(|(index, _)| index)
