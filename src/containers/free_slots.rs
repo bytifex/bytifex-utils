@@ -277,6 +277,42 @@ impl Iterator for MaybeOccupiedSlots<'_> {
     }
 }
 
+/// The slots of one bitmap word that may be occupied.
+pub(crate) enum MaybeOccupiedWord {
+    /// All 64 slots of the word.
+    Whole(std::ops::Range<usize>),
+    /// Some of the slots of the word, lowest first.
+    Part(SetBits),
+}
+
+impl MaybeOccupiedSlots<'_> {
+    /// Returns the slots that [`next`](Iterator::next) would yield from one word: those left
+    /// of the word it is in, or else those of the following word.
+    #[inline]
+    pub(crate) fn next_word(&mut self) -> Option<MaybeOccupiedWord> {
+        if self.current_word.bits != 0 {
+            let left = std::mem::replace(
+                &mut self.current_word,
+                SetBits {
+                    bits: 0,
+                    first_index: 0,
+                },
+            );
+            return Some(MaybeOccupiedWord::Part(left));
+        }
+
+        let (word_index, &in_bitmap) = self.words.next()?;
+        let first_index = word_index * WORD_BITS;
+        if in_bitmap == 0 && self.slot_count - first_index >= WORD_BITS {
+            let slots = first_index..first_index + WORD_BITS;
+            return Some(MaybeOccupiedWord::Whole(slots));
+        }
+
+        let slots = maybe_occupied_in_word(in_bitmap, word_index, self.slot_count);
+        Some(MaybeOccupiedWord::Part(slots))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -334,6 +370,23 @@ mod tests {
         expected.sort_unstable();
 
         assert!(free_slots.maybe_occupied().eq(expected.iter().copied()));
+
+        // word by word, after `next` has yielded some of the slots
+        for yielded in [0, 1, 63, 64, 100] {
+            let mut maybe_occupied = free_slots.maybe_occupied();
+            let mut slots: Vec<usize> = maybe_occupied.by_ref().take(yielded).collect();
+            while let Some(word) = maybe_occupied.next_word() {
+                match word {
+                    MaybeOccupiedWord::Whole(word) => {
+                        assert_eq!((word.start % WORD_BITS, word.len()), (0, WORD_BITS));
+                        slots.extend(word);
+                    }
+                    MaybeOccupiedWord::Part(word) => slots.extend(word),
+                }
+            }
+            assert_eq!(slots, expected);
+            assert_eq!(maybe_occupied.next(), None);
+        }
         let by_word = (0..free_slots.word_count())
             .flat_map(|word_index| free_slots.maybe_occupied_in_word(word_index));
         assert!(by_word.eq(expected.iter().copied()));

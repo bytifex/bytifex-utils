@@ -1,7 +1,7 @@
 use std::mem::DropGuard;
 
 use crate::containers::{
-    free_slots::{FreeSlots, MaybeOccupiedSlots},
+    free_slots::{FreeSlots, MaybeOccupiedSlots, MaybeOccupiedWord},
     slot_map::{DefaultSlotMapIndex, MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex},
 };
 
@@ -19,8 +19,17 @@ trait SlotValues {
     /// Returns the version and the object of slot `index`, or `None` if the slot is not
     /// occupied.
     ///
-    /// `index` must be greater than in every earlier call.
+    /// `index` must be greater than every slot asked for before.
     fn value_at(&mut self, index: usize) -> Option<(isize, Self::Value)>;
+
+    /// Returns the version of every slot in `slots`, in order, each with the object of the
+    /// slot if it is occupied.
+    ///
+    /// `slots.start` must be greater than every slot asked for before.
+    fn values_in(
+        &mut self,
+        slots: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = (isize, Option<Self::Value>)>;
 }
 
 impl<'a, T> SlotValues for &'a [Slot<T>] {
@@ -31,6 +40,17 @@ impl<'a, T> SlotValues for &'a [Slot<T>] {
         let slot = slots.get(index)?;
 
         Some((slot.version, slot.value.as_ref()?))
+    }
+
+    fn values_in(
+        &mut self,
+        slots: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = (isize, Option<&'a T>)> {
+        let all_slots: &'a [Slot<T>] = self;
+
+        all_slots[slots]
+            .iter()
+            .map(|slot| (slot.version, slot.value.as_ref()))
     }
 }
 
@@ -49,6 +69,20 @@ impl<'a, T> SlotValues for SlotsMut<'a, T> {
         self.consumed = index + 1;
 
         Some((slot.version, slot.value.as_mut()?))
+    }
+
+    fn values_in(
+        &mut self,
+        slots: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = (isize, Option<&'a mut T>)> {
+        let rest = std::mem::take(&mut self.rest).into_slice();
+        let (asked_for, rest) = rest[slots.start - self.consumed..].split_at_mut(slots.len());
+        self.rest = rest.iter_mut();
+        self.consumed = slots.end;
+
+        asked_for
+            .iter_mut()
+            .map(|slot| (slot.version, slot.value.as_mut()))
     }
 }
 
@@ -79,6 +113,41 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
+    }
+
+    /// Visits the slots a bitmap word at a time, and walks the slots of a word without a free
+    /// slot as a plain slice.
+    fn fold<Accumulator, F>(mut self, init: Accumulator, mut f: F) -> Accumulator
+    where
+        F: FnMut(Accumulator, Self::Item) -> Accumulator,
+    {
+        let mut accumulator = init;
+        while let Some(word) = self.maybe_occupied.next_word() {
+            match word {
+                MaybeOccupiedWord::Whole(slots) => {
+                    let first = slots.start;
+                    for (offset, (version, value)) in self.slots.values_in(slots).enumerate() {
+                        if let Some(value) = value {
+                            let index = DefaultSlotMapIndex {
+                                index: first + offset,
+                                version,
+                            };
+                            accumulator = f(accumulator, (index, value));
+                        }
+                    }
+                }
+                MaybeOccupiedWord::Part(slots) => {
+                    for index in slots {
+                        if let Some((version, value)) = self.slots.value_at(index) {
+                            let index = DefaultSlotMapIndex { index, version };
+                            accumulator = f(accumulator, (index, value));
+                        }
+                    }
+                }
+            }
+        }
+
+        accumulator
     }
 }
 
@@ -379,6 +448,14 @@ impl<'a, T> Iterator for SparseSlotMapIter<'a, T> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.occupied_slots.size_hint()
     }
+
+    fn fold<Accumulator, F>(self, init: Accumulator, mut f: F) -> Accumulator
+    where
+        F: FnMut(Accumulator, Self::Item) -> Accumulator,
+    {
+        self.occupied_slots
+            .fold(init, |accumulator, (_, value)| f(accumulator, value))
+    }
 }
 
 pub struct SparseSlotMapIterMut<'a, T> {
@@ -394,6 +471,14 @@ impl<'a, T> Iterator for SparseSlotMapIterMut<'a, T> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.occupied_slots.size_hint()
+    }
+
+    fn fold<Accumulator, F>(self, init: Accumulator, mut f: F) -> Accumulator
+    where
+        F: FnMut(Accumulator, Self::Item) -> Accumulator,
+    {
+        self.occupied_slots
+            .fold(init, |accumulator, (_, value)| f(accumulator, value))
     }
 }
 
@@ -749,6 +834,69 @@ mod tests {
     }
 
     #[test]
+    fn fold_continues_where_next_stopped() {
+        // with a cache of 2, the other free slots are in the bitmap
+        let mut map = SparseSlotMap::<usize, DefaultSlotMapIndex, 2>::new();
+        let indices: Vec<_> = (0..300).map(|value| map.insert(value)).collect();
+        // Word 0 gets a cached free slot and word 1 a retired slot, which leaves both without a
+        // free slot in the bitmap, like word 3. Word 2 gets free slots, and so does the last
+        // word, which has 44 slots.
+        map.slots[70].version = MAX_REUSABLE_RELEASED_VERSION + 1;
+        assert_eq!(
+            map.remove(handle(70, MAX_REUSABLE_RELEASED_VERSION + 1)),
+            Some(70)
+        );
+        for removed in [10, 128, 133, 150, 191, 299] {
+            assert_eq!(map.remove(indices[removed]), Some(removed));
+        }
+
+        // a `for` loop only calls `next`
+        let mut expected = Vec::new();
+        for (index, value) in map.iter_with_index() {
+            expected.push((index, *value));
+        }
+        assert_eq!(expected.len(), 293);
+
+        for yielded in 0..=expected.len() {
+            let left = &expected[yielded..];
+
+            let mut iter = map.iter();
+            assert_eq!(iter.by_ref().take(yielded).count(), yielded);
+            let mut folded = Vec::new();
+            iter.for_each(|value| folded.push(*value));
+            assert!(folded.iter().eq(left.iter().map(|(_, value)| value)));
+
+            let mut iter = map.iter_with_index();
+            assert_eq!(iter.by_ref().take(yielded).count(), yielded);
+            let mut folded = Vec::new();
+            iter.for_each(|(index, value)| folded.push((index, *value)));
+            assert_eq!(folded, left);
+
+            let mut iter = map.iter_mut();
+            assert_eq!(iter.by_ref().take(yielded).count(), yielded);
+            let folded = iter.fold(Vec::new(), |mut folded, value| {
+                folded.push(*value);
+                folded
+            });
+            assert!(folded.iter().eq(left.iter().map(|(_, value)| value)));
+        }
+    }
+
+    #[test]
+    fn fold_through_iter_mut_changes_the_objects() {
+        let mut map = Map::<usize>::new();
+        let indices: Vec<_> = (0..200).map(|value| map.insert(value)).collect();
+        assert_eq!(map.remove(indices[150]), Some(150));
+
+        map.iter_mut().for_each(|value| *value += 1000);
+
+        let expected = (0..200)
+            .filter(|&value| value != 150)
+            .map(|value| value + 1000);
+        assert!(map.iter().copied().eq(expected));
+    }
+
+    #[test]
     fn iterators_report_the_number_of_objects_left() {
         let (mut map, indices) = items(5);
         assert_eq!(map.remove(indices[1]), Some("item1".to_string()));
@@ -959,6 +1107,9 @@ mod tests {
             assert_eq!(map.is_empty(), model.is_empty());
             assert_eq!(map.iter().size_hint(), (model.len(), Some(model.len())));
             assert!(map.iter().eq(model.values().map(|(_, value)| value)));
+            let mut folded = Vec::with_capacity(model.len());
+            map.iter().for_each(|value| folded.push(*value));
+            assert!(folded.iter().eq(model.values().map(|(_, value)| value)));
             assert!(
                 map.iter_with_index()
                     .eq(model.values().map(|(index, value)| (*index, value)))
