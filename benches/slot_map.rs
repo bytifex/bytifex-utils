@@ -189,6 +189,19 @@ fn retain<M: Map>() -> Run {
     })
 }
 
+/// Drains a freshly filled map; filling it is not timed.
+fn drain<M: Map>() -> Run {
+    Box::new(|| {
+        let mut map = M::default();
+        for value in 0..N as u64 {
+            map.insert(value);
+        }
+        let start = Instant::now();
+        black_box(map.drain().sum::<u64>());
+        start.elapsed()
+    })
+}
+
 fn main() {
     println!(
         "{:<48} {:>9} {:>9}",
@@ -221,4 +234,5 @@ fn main() {
         remove_one_insert_one(N / 2)
     );
     bench!("retain (keep half)", N, retain());
+    bench!("drain", N, drain());
 }
