@@ -138,5 +138,23 @@ fn dense_and_sparse_maps_behave_alike_and_return_the_same_indices() {
         // the initial capacity changes nothing
         assert_eq!(run_random_operations::<Dense>(seed, Some(1000)), dense);
         assert_eq!(run_random_operations::<Sparse>(seed, Some(1000)), sparse);
+
+        // nor does the size of the free slot queue
+        assert_eq!(
+            run_random_operations::<DenseSlotMap<u32, TestIndex, 0>>(seed, None),
+            dense
+        );
+        assert_eq!(
+            run_random_operations::<DenseSlotMap<u32, TestIndex, 3>>(seed, None),
+            dense
+        );
+        assert_eq!(
+            run_random_operations::<SparseSlotMap<u32, TestIndex, 0>>(seed, None),
+            dense
+        );
+        assert_eq!(
+            run_random_operations::<SparseSlotMap<u32, TestIndex, 3>>(seed, None),
+            dense
+        );
     }
 }

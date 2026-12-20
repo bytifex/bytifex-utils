@@ -5,8 +5,8 @@
 ///
 /// An insertion uses the free slot with the lowest index, and adds a slot only if none is free.
 /// The indices therefore depend only on the sequence of operations: maps that get the same
-/// operations return the same indices, whatever their implementation, object type or initial
-/// capacity, and an index from one of them can be used with the others.
+/// operations return the same indices, whatever their implementation, object type, initial
+/// capacity or other settings, and an index from one of them can be used with the others.
 ///
 /// "The same operations" means the same calls in the same order, with the same indices, and
 /// the same outcomes where the caller decides them: whether an
@@ -64,13 +64,14 @@ pub trait SlotMap: Default {
     }
 }
 
-/// Implements [`SlotMap`] for the map type `$map<T, IndexType>` by calling its inherent
-/// methods, which have the names and signatures of the trait's.
+/// Implements [`SlotMap`] for the map type `$map<T, IndexType, FREE_QUEUE_SIZE>` by calling its
+/// inherent methods, which have the names and signatures of the trait's.
 macro_rules! impl_slot_map {
     ($map:ident) => {
         // In every body, the call resolves to the inherent method: inherent methods take
         // precedence over trait methods of the same name.
-        impl<T, IndexType> $crate::containers::slot_map::SlotMap for $map<T, IndexType>
+        impl<T, IndexType, const FREE_QUEUE_SIZE: usize> $crate::containers::slot_map::SlotMap
+            for $map<T, IndexType, FREE_QUEUE_SIZE>
         where
             IndexType: $crate::containers::slot_map::SlotMapIndex,
         {

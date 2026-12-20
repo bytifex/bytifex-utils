@@ -1,5 +1,9 @@
 const WORD_BITS: usize = u64::BITS as usize;
 
+// `SetBits`, `MaybeOccupiedSlots` and `maybe_occupied_in_word` are not generic, so their functions
+// would stay function calls in their generic callers, which are compiled in the crates that use
+// them. Hence the `#[inline]`s.
+
 /// Iterates over the set bits of `bits`, lowest first, and yields `first_index` plus the
 /// position of each.
 pub(crate) struct SetBits {
@@ -24,33 +28,39 @@ impl Iterator for SetBits {
     }
 }
 
-/// The set of the free slots that may be reused, as one bit per slot.
+/// The set of the free slots that may be reused.
 ///
-/// Summary levels above the bits make finding the lowest slot of the set take one step per
-/// level, however many slots there are.
-#[derive(Default)]
-pub(crate) struct FreeSlots {
+/// Up to `QUEUE_SIZE` of its lowest slots wait in a queue, where adding a slot and taking the
+/// lowest one take a few steps. The other slots have a bit each in a bitmap. Summary levels
+/// above the bits make finding the lowest slot of the bitmap take one step per level, however
+/// many slots there are.
+pub(crate) struct FreeSlots<const QUEUE_SIZE: usize> {
     /// Bit `i` of a level is bit `i % 64` of its word `i / 64`. Bit `i` of `levels[0]` is set
-    /// if slot `i` is in the set, and bit `i` of `levels[n + 1]` is set if word `i` of
+    /// if slot `i` is in the bitmap, and bit `i` of `levels[n + 1]` is set if word `i` of
     /// `levels[n]` is not zero. The last level has one word.
     levels: Vec<Vec<u64>>,
     /// The slots are `0..slot_count`; the bits past them are not set.
     slot_count: usize,
+    /// The queued slots are `queue[..queue_len]`, highest first. Each of them is lower than
+    /// every slot in the bitmap.
+    queue: [usize; QUEUE_SIZE],
+    queue_len: usize,
 }
 
-// The functions on the path of an insertion, a removal or an iteration step are `#[inline]`:
-// they are not generic, so they would otherwise stay function calls in their generic callers,
-// which are compiled in the crates that use them.
-impl FreeSlots {
+impl<const QUEUE_SIZE: usize> FreeSlots<QUEUE_SIZE> {
     pub(crate) fn with_capacity(slot_count: usize) -> Self {
-        let mut free_slots = Self::default();
+        let mut free_slots = FreeSlots {
+            levels: Vec::new(),
+            slot_count: 0,
+            queue: [0; QUEUE_SIZE],
+            queue_len: 0,
+        };
         free_slots.cover(slot_count);
 
         free_slots
     }
 
     /// Adds a slot after the last one. It is not in the set.
-    #[inline]
     pub(crate) fn add_slot(&mut self) {
         self.slot_count += 1;
         self.cover(self.slot_count);
@@ -86,8 +96,73 @@ impl FreeSlots {
         }
     }
 
-    #[inline]
-    pub(crate) fn insert(&mut self, mut index: usize) {
+    /// Adds the slot `index`, which must not be in the set.
+    pub(crate) fn insert(&mut self, index: usize) {
+        if QUEUE_SIZE == 0 {
+            return self.insert_into_bitmap(index);
+        }
+
+        if self.queue_len == 0 {
+            let Some(lowest) = self.lowest_in_bitmap() else {
+                self.queue[0] = index;
+                self.queue_len = 1;
+                return;
+            };
+            // the queue needs a slot to compare `index` with: the lowest one of the bitmap
+            self.remove_from_bitmap(lowest);
+            self.queue[0] = lowest;
+            self.queue_len = 1;
+        }
+
+        let highest = self.queue[0];
+        if index < highest {
+            if self.queue_len == QUEUE_SIZE {
+                // the highest queued slot makes room; it is lower than every slot in the bitmap
+                self.insert_into_bitmap(highest);
+                self.queue.copy_within(1.., 0);
+                self.queue_len -= 1;
+            }
+
+            // keeps the queue sorted; a slot lower than every queued one moves none of them
+            let mut position = self.queue_len;
+            while position > 0 && self.queue[position - 1] < index {
+                self.queue[position] = self.queue[position - 1];
+                position -= 1;
+            }
+            self.queue[position] = index;
+            self.queue_len += 1;
+        } else if self.queue_len < QUEUE_SIZE && self.bitmap_is_empty() {
+            // higher than every queued slot, and the bitmap has no slot that could be lower
+            self.queue.copy_within(..self.queue_len, 1);
+            self.queue[0] = index;
+            self.queue_len += 1;
+        } else {
+            self.insert_into_bitmap(index);
+        }
+    }
+
+    /// Returns the lowest slot of the set.
+    pub(crate) fn lowest(&self) -> Option<usize> {
+        match self.queue_len.checked_sub(1) {
+            Some(last) => Some(self.queue[last]),
+            None => self.lowest_in_bitmap(),
+        }
+    }
+
+    /// Removes the lowest slot of the set and returns it.
+    pub(crate) fn take_lowest(&mut self) -> Option<usize> {
+        if let Some(last) = self.queue_len.checked_sub(1) {
+            self.queue_len = last;
+            return Some(self.queue[last]);
+        }
+
+        let lowest = self.lowest_in_bitmap()?;
+        self.remove_from_bitmap(lowest);
+
+        Some(lowest)
+    }
+
+    fn insert_into_bitmap(&mut self, mut index: usize) {
         for words in &mut self.levels {
             let word = &mut words[index / WORD_BITS];
             let was_zero = *word == 0;
@@ -100,8 +175,7 @@ impl FreeSlots {
         }
     }
 
-    #[inline]
-    pub(crate) fn remove(&mut self, mut index: usize) {
+    fn remove_from_bitmap(&mut self, mut index: usize) {
         for words in &mut self.levels {
             let word = &mut words[index / WORD_BITS];
             *word &= !(1 << (index % WORD_BITS));
@@ -113,9 +187,7 @@ impl FreeSlots {
         }
     }
 
-    /// Returns the lowest slot of the set.
-    #[inline]
-    pub(crate) fn lowest(&self) -> Option<usize> {
+    fn lowest_in_bitmap(&self) -> Option<usize> {
         let mut index = 0;
         for words in self.levels.iter().rev() {
             // only the word of the last level can be zero: every other word is reached through
@@ -130,30 +202,32 @@ impl FreeSlots {
         (!self.levels.is_empty()).then_some(index)
     }
 
-    /// One bit per slot, set if the slot is in the set.
-    #[inline]
+    fn bitmap_is_empty(&self) -> bool {
+        self.levels.last().is_none_or(|top| top[0] == 0)
+    }
+
+    /// One bit per slot, set if the slot is in the bitmap.
     fn words(&self) -> &[u64] {
         self.levels.first().map_or(&[], |words| words)
     }
 
     /// The number of words that have a bit of a slot.
-    #[inline]
     pub(crate) fn word_count(&self) -> usize {
         self.slot_count.div_ceil(WORD_BITS)
     }
 
-    /// Returns the slots of word `word_index` that are not in the set, lowest first.
+    /// Returns the slots of word `word_index` that may be occupied, lowest first: every slot
+    /// that is not in the set, and the queued ones.
     ///
     /// `word_index` must be less than [`word_count`](Self::word_count).
-    #[inline]
-    pub(crate) fn not_free_in_word(&self, word_index: usize) -> SetBits {
-        not_free_in_word(self.words()[word_index], word_index, self.slot_count)
+    pub(crate) fn maybe_occupied_in_word(&self, word_index: usize) -> SetBits {
+        maybe_occupied_in_word(self.words()[word_index], word_index, self.slot_count)
     }
 
-    /// Returns the slots that are not in the set, lowest first.
-    #[inline]
-    pub(crate) fn not_free(&self) -> NotFreeSlots<'_> {
-        NotFreeSlots {
+    /// Returns the slots that may be occupied, lowest first: every slot that is not in the
+    /// set, and the queued ones.
+    pub(crate) fn maybe_occupied(&self) -> MaybeOccupiedSlots<'_> {
+        MaybeOccupiedSlots {
             words: self.words()[..self.word_count()].iter().enumerate(),
             slot_count: self.slot_count,
             current_word: SetBits {
@@ -164,29 +238,30 @@ impl FreeSlots {
     }
 }
 
-/// Returns the slots of a word of [`FreeSlots::words`] that are not free, lowest first. `free`
-/// is the word, which must have a bit of a slot, and `slot_count` the number of slots.
+/// Returns the slots of a word of [`FreeSlots::words`] that are not in the bitmap, lowest
+/// first. `in_bitmap` is the word, which must have a bit of a slot, and `slot_count` the number
+/// of slots.
 #[inline]
-fn not_free_in_word(free: u64, word_index: usize, slot_count: usize) -> SetBits {
+fn maybe_occupied_in_word(in_bitmap: u64, word_index: usize, slot_count: usize) -> SetBits {
     let first_index = word_index * WORD_BITS;
     // 1..=64, as the word has a bit of a slot
     let slots_in_word = (slot_count - first_index).min(WORD_BITS);
     let slots = u64::MAX >> (WORD_BITS - slots_in_word);
 
     SetBits {
-        bits: !free & slots,
+        bits: !in_bitmap & slots,
         first_index,
     }
 }
 
-pub(crate) struct NotFreeSlots<'a> {
+pub(crate) struct MaybeOccupiedSlots<'a> {
     /// The words after the current one.
     words: std::iter::Enumerate<std::slice::Iter<'a, u64>>,
     slot_count: usize,
     current_word: SetBits,
 }
 
-impl Iterator for NotFreeSlots<'_> {
+impl Iterator for MaybeOccupiedSlots<'_> {
     type Item = usize;
 
     #[inline]
@@ -196,8 +271,8 @@ impl Iterator for NotFreeSlots<'_> {
                 return Some(index);
             }
 
-            let (word_index, &free) = self.words.next()?;
-            self.current_word = not_free_in_word(free, word_index, self.slot_count);
+            let (word_index, &in_bitmap) = self.words.next()?;
+            self.current_word = maybe_occupied_in_word(in_bitmap, word_index, self.slot_count);
         }
     }
 }
@@ -208,60 +283,103 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn free_slots_match_a_model_across_levels() {
+    /// Applies random operations to a set with the given queue size and to a model of it.
+    fn check_against_a_model<const QUEUE_SIZE: usize>() {
         let mut rng = fastrand::Rng::with_seed(0xf5ee);
-        let mut free_slots = FreeSlots::default();
+        let mut free_slots = FreeSlots::<QUEUE_SIZE>::with_capacity(0);
         let mut model = BTreeSet::new();
         assert_eq!(free_slots.lowest(), None);
-        assert_eq!(free_slots.not_free().next(), None);
+        assert_eq!(free_slots.take_lowest(), None);
+        assert_eq!(free_slots.maybe_occupied().next(), None);
 
         // more than 64 * 64 slots need three levels
         for step in 0..30_000 {
-            match rng.u8(0..10) {
-                0..2 => free_slots.add_slot(),
-                2..6 if free_slots.slot_count > 0 => {
+            match rng.u16(0..1000) {
+                0..200 => free_slots.add_slot(),
+                200..650 if free_slots.slot_count > 0 => {
                     let index = rng.usize(..free_slots.slot_count);
-                    free_slots.insert(index);
-                    model.insert(index);
+                    if model.insert(index) {
+                        free_slots.insert(index);
+                    }
                 }
-                6..9 if free_slots.slot_count > 0 => {
-                    let index = rng.usize(..free_slots.slot_count);
-                    free_slots.remove(index);
-                    model.remove(&index);
-                }
-                9 => {
-                    // empties the set from its low end
-                    for _ in 0..rng.usize(..200) {
-                        let lowest = free_slots.lowest();
-                        assert_eq!(lowest, model.pop_first());
-                        if let Some(lowest) = lowest {
-                            free_slots.remove(lowest);
-                        }
+                650..950 => assert_eq!(free_slots.take_lowest(), model.pop_first()),
+                950..955 => {
+                    // empties the queue, and the bitmap from its low end
+                    for _ in 0..rng.usize(..400) {
+                        assert_eq!(free_slots.take_lowest(), model.pop_first());
                     }
                 }
                 _ => {}
             }
 
             assert_eq!(free_slots.lowest(), model.first().copied());
+            assert!(free_slots.queue_len <= QUEUE_SIZE);
             if step % 500 == 0 {
-                let not_free = (0..free_slots.slot_count).filter(|index| !model.contains(index));
-                assert!(free_slots.not_free().eq(not_free));
+                check_maybe_occupied(&free_slots, &model);
             }
         }
+        check_maybe_occupied(&free_slots, &model);
         assert_eq!(free_slots.levels.len(), 3);
     }
 
+    fn check_maybe_occupied<const QUEUE_SIZE: usize>(
+        free_slots: &FreeSlots<QUEUE_SIZE>,
+        model: &BTreeSet<usize>,
+    ) {
+        // the slots that are not free, and the queued ones, which are the lowest free ones
+        let mut expected: Vec<usize> = (0..free_slots.slot_count)
+            .filter(|index| !model.contains(index))
+            .chain(model.iter().copied().take(free_slots.queue_len))
+            .collect();
+        expected.sort_unstable();
+
+        assert!(free_slots.maybe_occupied().eq(expected.iter().copied()));
+        let by_word = (0..free_slots.word_count())
+            .flat_map(|word_index| free_slots.maybe_occupied_in_word(word_index));
+        assert!(by_word.eq(expected.iter().copied()));
+    }
+
     #[test]
-    fn free_slots_capacity_does_not_add_slots() {
-        let mut free_slots = FreeSlots::with_capacity(1000);
+    fn free_slots_match_a_model_with_every_queue_size() {
+        check_against_a_model::<0>();
+        check_against_a_model::<1>();
+        check_against_a_model::<2>();
+        check_against_a_model::<3>();
+        check_against_a_model::<16>();
+    }
+
+    #[test]
+    fn capacity_does_not_add_slots() {
+        let mut free_slots = FreeSlots::<0>::with_capacity(1000);
         assert_eq!(free_slots.lowest(), None);
-        assert_eq!(free_slots.not_free().next(), None);
+        assert_eq!(free_slots.maybe_occupied().next(), None);
 
         free_slots.add_slot();
-        assert_eq!(free_slots.not_free().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(free_slots.maybe_occupied().collect::<Vec<_>>(), vec![0]);
         free_slots.insert(0);
         assert_eq!(free_slots.lowest(), Some(0));
-        assert_eq!(free_slots.not_free().next(), None);
+        assert_eq!(free_slots.maybe_occupied().next(), None);
+    }
+
+    #[test]
+    fn queue_takes_the_lowest_slots() {
+        let mut free_slots = FreeSlots::<2>::with_capacity(0);
+        for _ in 0..10 {
+            free_slots.add_slot();
+        }
+
+        // 5 and 7 are queued; 3 pushes 7 out, and 9 is higher than the queued ones
+        for index in [5, 7, 3, 9] {
+            free_slots.insert(index);
+        }
+        assert_eq!(free_slots.queue[..free_slots.queue_len], [5, 3]);
+        // the queued slots count as slots that may be occupied
+        let maybe_occupied: Vec<_> = free_slots.maybe_occupied().collect();
+        assert_eq!(maybe_occupied, vec![0, 1, 2, 3, 4, 5, 6, 8]);
+
+        for lowest in [3, 5, 7, 9] {
+            assert_eq!(free_slots.take_lowest(), Some(lowest));
+        }
+        assert_eq!(free_slots.take_lowest(), None);
     }
 }

@@ -1,7 +1,7 @@
 use std::mem::DropGuard;
 
 use crate::containers::{
-    free_slots::{FreeSlots, NotFreeSlots},
+    free_slots::{FreeSlots, MaybeOccupiedSlots},
     slot_map::{DefaultSlotMapIndex, MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex},
 };
 
@@ -54,7 +54,7 @@ impl<'a, T> SlotValues for SlotsMut<'a, T> {
 
 /// Yields the objects of the occupied slots with their indices, in slot order.
 struct OccupiedSlots<'a, Slots> {
-    not_free: NotFreeSlots<'a>,
+    maybe_occupied: MaybeOccupiedSlots<'a>,
     slots: Slots,
     /// The number of occupied slots not yielded yet.
     remaining: usize,
@@ -66,8 +66,8 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
     fn next(&mut self) -> Option<Self::Item> {
         // stops before the free slots that may follow the last occupied one
         while self.remaining > 0 {
-            let index = self.not_free.next()?;
-            // a slot that is neither free nor occupied is a retired one
+            let index = self.maybe_occupied.next()?;
+            // the others are queued free slots and retired ones
             if let Some((version, value)) = self.slots.value_at(index) {
                 self.remaining -= 1;
                 return Some((DefaultSlotMapIndex { index, version }, value));
@@ -91,7 +91,7 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
 ///
 /// An insertion reuses the free slot with the lowest index, and adds a slot only if none is
 /// free. Indices and iteration order therefore depend only on the sequence of operations, never
-/// on the objects, their type or the initial capacity. If the same operations are applied to
+/// on the objects, their type, the initial capacity or the size of the free slot queue. If the same operations are applied to
 /// two maps, even ones with different object types, they return the same indices and iterate
 /// in the same order. An index from one map can then be used with the other, e.g. to keep the
 /// columns of a struct-of-arrays in separate maps.
@@ -101,21 +101,33 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
 /// [`insert_with_index`](Self::insert_with_index) callback succeeds, fails or panics, and
 /// what each [`retain`](Self::retain) call to `keep` returns (`keep` visits objects in
 /// iteration order, so the n-th calls of both maps visit corresponding objects).
-pub struct SparseSlotMap<T, IndexType> {
+///
+/// # Free slot queue
+///
+/// Up to `FREE_QUEUE_SIZE` of the lowest free slots wait in a queue, from which they are reused
+/// in fewer steps than the other free slots. Removing one object and inserting another, again
+/// and again, uses the queue only. A longer queue also serves longer runs of removals that are
+/// followed by as many insertions, and takes `FREE_QUEUE_SIZE` more machine words in the map;
+/// `0` turns the queue off. The size does not change the indices the map returns.
+pub struct SparseSlotMap<T, IndexType, const FREE_QUEUE_SIZE: usize = 16> {
     slots: Vec<Slot<T>>,
-    free_slots: FreeSlots,
+    free_slots: FreeSlots<FREE_QUEUE_SIZE>,
     /// The number of occupied slots.
     len: usize,
     _marker: std::marker::PhantomData<IndexType>,
 }
 
-impl<T, IndexType: SlotMapIndex> Default for SparseSlotMap<T, IndexType> {
+impl<T, IndexType: SlotMapIndex, const FREE_QUEUE_SIZE: usize> Default
+    for SparseSlotMap<T, IndexType, FREE_QUEUE_SIZE>
+{
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T, IndexType: SlotMapIndex> SparseSlotMap<T, IndexType> {
+impl<T, IndexType: SlotMapIndex, const FREE_QUEUE_SIZE: usize>
+    SparseSlotMap<T, IndexType, FREE_QUEUE_SIZE>
+{
     pub fn new() -> Self {
         Self::with_capacity(0)
     }
@@ -130,9 +142,8 @@ impl<T, IndexType: SlotMapIndex> SparseSlotMap<T, IndexType> {
     }
 
     pub fn insert(&mut self, value: T) -> IndexType {
-        let (index, version) = match self.free_slots.lowest() {
+        let (index, version) = match self.free_slots.take_lowest() {
             Some(index) => {
-                self.free_slots.remove(index);
                 let slot = &mut self.slots[index];
                 slot.version += 1;
                 slot.value = Some(value);
@@ -189,7 +200,8 @@ impl<T, IndexType: SlotMapIndex> SparseSlotMap<T, IndexType> {
         let value = f(&map_index)?;
         let map = DropGuard::dismiss(guard);
 
-        map.free_slots.remove(index);
+        let taken = map.free_slots.take_lowest();
+        debug_assert_eq!(taken, Some(index));
         map.len += 1;
 
         let slot = &mut map.slots[index];
@@ -201,13 +213,16 @@ impl<T, IndexType: SlotMapIndex> SparseSlotMap<T, IndexType> {
     /// Skips the next version of the free slot `index`, so the index with that version never
     /// refers to an object. The slot stays free, or is retired if it passes
     /// [`MAX_REUSABLE_RELEASED_VERSION`].
+    ///
+    /// `index` must be the lowest free slot.
     fn burn_reserved_slot(&mut self, index: usize) {
         let slot = &mut self.slots[index];
         // a free slot's version is even and at most MAX_REUSABLE_RELEASED_VERSION, so adding 2
         // keeps it even (free) and cannot overflow
         slot.version += 2;
         if slot.version > MAX_REUSABLE_RELEASED_VERSION {
-            self.free_slots.remove(index);
+            let retired = self.free_slots.take_lowest();
+            debug_assert_eq!(retired, Some(index));
         }
     }
 
@@ -270,7 +285,7 @@ impl<T, IndexType: SlotMapIndex> SparseSlotMap<T, IndexType> {
     pub fn iter_mut(&mut self) -> SparseSlotMapIterMut<'_, T> {
         SparseSlotMapIterMut {
             occupied_slots: OccupiedSlots {
-                not_free: self.free_slots.not_free(),
+                maybe_occupied: self.free_slots.maybe_occupied(),
                 slots: SlotsMut {
                     rest: self.slots.iter_mut(),
                     consumed: 0,
@@ -289,7 +304,7 @@ impl<T, IndexType: SlotMapIndex> SparseSlotMap<T, IndexType> {
 
     fn occupied_slots(&self) -> OccupiedSlots<'_, &[Slot<T>]> {
         OccupiedSlots {
-            not_free: self.free_slots.not_free(),
+            maybe_occupied: self.free_slots.maybe_occupied(),
             slots: &self.slots,
             remaining: self.len,
         }
@@ -313,8 +328,8 @@ impl<T, IndexType: SlotMapIndex> SparseSlotMap<T, IndexType> {
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         for word_index in 0..self.free_slots.word_count() {
             // the slots of the word are read before any of them is freed
-            for index in self.free_slots.not_free_in_word(word_index) {
-                // a slot without an object is a retired one
+            for index in self.free_slots.maybe_occupied_in_word(word_index) {
+                // a slot without an object is a queued free slot or a retired one
                 if self.slots[index].value.as_ref().is_none_or(&mut keep) {
                     continue;
                 }
@@ -329,7 +344,7 @@ impl<T, IndexType: SlotMapIndex> SparseSlotMap<T, IndexType> {
         let mut values = Vec::with_capacity(self.len);
         for word_index in 0..self.free_slots.word_count() {
             // the slots of the word are read before any of them is freed
-            for index in self.free_slots.not_free_in_word(word_index) {
+            for index in self.free_slots.maybe_occupied_in_word(word_index) {
                 values.extend(self.take_at(index));
             }
         }
@@ -860,13 +875,13 @@ mod tests {
         assert_eq!(map.insert("fresh".to_string()), handle(1, 1));
     }
 
-    /// Applies random operations to a map, to a second map with another object type and
-    /// capacity, and to a model of what the slots should hold.
+    /// Applies random operations to a map, to a second map with another object type, capacity
+    /// and free slot queue size, and to a model of what the slots should hold.
     #[test]
     fn random_operations_match_a_model() {
         let mut rng = fastrand::Rng::with_seed(0x5107);
         let mut map = Map::<u32>::new();
-        let mut other = Map::<()>::with_capacity(300);
+        let mut other = SparseSlotMap::<(), DefaultSlotMapIndex, 3>::with_capacity(300);
         // the live objects by slot
         let mut model = BTreeMap::<usize, (DefaultSlotMapIndex, u32)>::new();
         let mut slot_count = 0;

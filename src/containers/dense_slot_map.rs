@@ -35,7 +35,7 @@ struct Slot {
 /// # Deterministic indices
 ///
 /// Indices and iteration order depend only on the sequence of operations, never on the objects,
-/// their type or the initial capacity. If the same operations are applied to two maps, even
+/// their type, the initial capacity or the size of the free slot queue. If the same operations are applied to two maps, even
 /// ones with different object types, they return the same indices and iterate in the same
 /// order. An index from one map can then be used with the other, e.g. to keep the columns of a
 /// struct-of-arrays in separate maps.
@@ -45,28 +45,40 @@ struct Slot {
 /// [`insert_with_index`](Self::insert_with_index) callback succeeds, fails or panics, and
 /// what each [`retain`](Self::retain) call to `keep` returns (`keep` visits objects in
 /// iteration order, so the n-th calls of both maps visit corresponding objects).
-pub struct DenseSlotMap<T, IndexType: SlotMapIndex> {
+///
+/// # Free slot queue
+///
+/// Up to `FREE_QUEUE_SIZE` of the lowest free slots wait in a queue, from which they are reused
+/// in fewer steps than the other free slots. Removing one object and inserting another, again
+/// and again, uses the queue only. A longer queue also serves longer runs of removals that are
+/// followed by as many insertions, and takes `FREE_QUEUE_SIZE` more machine words in the map;
+/// `0` turns the queue off. The size does not change the indices the map returns.
+pub struct DenseSlotMap<T, IndexType: SlotMapIndex, const FREE_QUEUE_SIZE: usize = 16> {
     values: Vec<T>,
     /// `dense_to_slot[i]` is the slot of `values[i]`.
     dense_to_slot: Vec<usize>,
     slots: Vec<Slot>,
-    free_slots: FreeSlots,
+    free_slots: FreeSlots<FREE_QUEUE_SIZE>,
     _marker: std::marker::PhantomData<IndexType>,
 }
 
-impl<T, IndexType: SlotMapIndex> Default for DenseSlotMap<T, IndexType> {
+impl<T, IndexType: SlotMapIndex, const FREE_QUEUE_SIZE: usize> Default
+    for DenseSlotMap<T, IndexType, FREE_QUEUE_SIZE>
+{
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
+impl<T, IndexType: SlotMapIndex, const FREE_QUEUE_SIZE: usize>
+    DenseSlotMap<T, IndexType, FREE_QUEUE_SIZE>
+{
     pub fn new() -> Self {
         DenseSlotMap {
             values: Vec::new(),
             dense_to_slot: Vec::new(),
             slots: Vec::new(),
-            free_slots: FreeSlots::default(),
+            free_slots: FreeSlots::with_capacity(0),
             _marker: Default::default(),
         }
     }
@@ -84,9 +96,8 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
     pub fn insert(&mut self, value: T) -> IndexType {
         let dense_index = self.values.len();
 
-        let (index, version) = match self.free_slots.lowest() {
+        let (index, version) = match self.free_slots.take_lowest() {
             Some(index) => {
-                self.free_slots.remove(index);
                 let slot = &mut self.slots[index];
                 slot.version += 1;
                 slot.dense_index = dense_index;
@@ -145,7 +156,8 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
         let value = f(&map_index)?;
         let map = DropGuard::dismiss(guard);
 
-        map.free_slots.remove(index);
+        let taken = map.free_slots.take_lowest();
+        debug_assert_eq!(taken, Some(index));
 
         let dense_index = map.values.len();
         let slot = &mut map.slots[index];
@@ -161,13 +173,16 @@ impl<T, IndexType: SlotMapIndex> DenseSlotMap<T, IndexType> {
     /// Skips the next version of the free slot `index`, so the index with that version never
     /// refers to an object. The slot stays free, or is retired if it passes
     /// [`MAX_REUSABLE_RELEASED_VERSION`].
+    ///
+    /// `index` must be the lowest free slot.
     fn burn_reserved_slot(&mut self, index: usize) {
         let slot = &mut self.slots[index];
         // a free slot's version is even and at most MAX_REUSABLE_RELEASED_VERSION, so adding 2
         // keeps it even (free) and cannot overflow
         slot.version += 2;
         if slot.version > MAX_REUSABLE_RELEASED_VERSION {
-            self.free_slots.remove(index);
+            let retired = self.free_slots.take_lowest();
+            debug_assert_eq!(retired, Some(index));
         }
     }
 
@@ -1018,9 +1033,9 @@ mod tests {
         assert_eq!(map.len(), 2);
     }
 
-    fn assert_same_state<A, B>(
+    fn assert_same_state<A, B, const B_FREE_QUEUE_SIZE: usize>(
         a: &DenseSlotMap<A, DefaultSlotMapIndex>,
-        b: &DenseSlotMap<B, DefaultSlotMapIndex>,
+        b: &DenseSlotMap<B, DefaultSlotMapIndex, B_FREE_QUEUE_SIZE>,
     ) {
         let slots = |slots: &[Slot]| {
             slots
@@ -1030,8 +1045,7 @@ mod tests {
         };
         assert_eq!(slots(&a.slots), slots(&b.slots));
         assert_eq!(a.dense_to_slot, b.dense_to_slot);
-        // the slots are the same, so the same ones are free if the same ones are not
-        assert!(a.free_slots.not_free().eq(b.free_slots.not_free()));
+        assert_eq!(a.free_slots.lowest(), b.free_slots.lowest());
         assert!(
             a.iter_with_index()
                 .map(|(index, _)| index)
@@ -1043,7 +1057,8 @@ mod tests {
     fn same_operations_give_same_indices_for_different_object_types() {
         let mut rng = fastrand::Rng::with_seed(0x5107);
         let mut a = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
-        let mut b = DenseSlotMap::<(), DefaultSlotMapIndex>::with_capacity(16);
+        // another object type, capacity and free slot queue size
+        let mut b = DenseSlotMap::<(), DefaultSlotMapIndex, 2>::with_capacity(16);
         let mut issued = Vec::new();
 
         for step in 0..5000 {
