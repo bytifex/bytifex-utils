@@ -131,23 +131,12 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
         &mut self,
         f: impl FnOnce(&IndexType) -> Result<T, ErrorType>,
     ) -> Result<(IndexType, &T), ErrorType> {
-        // Reserve a free slot. A fresh slot is pushed as a free placeholder (version 0), so both
-        // cases are handled identically from here on.
-        let index = match self.free_slots.lowest() {
-            Some(index) => index,
-            None => {
-                let index = self.slots.len();
-                self.slots.push(Slot {
-                    version: 0,
-                    dense_index: 0,
-                });
-                self.free_slots.add_slot();
-                self.free_slots.insert(index);
-                index
-            }
+        // The lowest free slot, or else a fresh one, which is `slots.len()` and is not added
+        // before `f` has returned.
+        let (index, version) = match self.free_slots.lowest() {
+            Some(index) => (index, self.slots[index].version + 1),
+            None => (self.slots.len(), 1),
         };
-
-        let version = self.slots[index].version + 1;
         let map_index: IndexType = DefaultSlotMapIndex { index, version }.into();
 
         // `f` sees the handle before the slot is committed and may keep a copy of it. If `f`
@@ -156,13 +145,20 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
         let value = f(&map_index)?;
         let map = DropGuard::dismiss(guard);
 
-        let taken = map.free_slots.take_lowest();
-        debug_assert_eq!(taken, Some(index));
-
         let dense_index = map.values.len();
-        let slot = &mut map.slots[index];
-        slot.version = version;
-        slot.dense_index = dense_index;
+        if index == map.slots.len() {
+            map.slots.push(Slot {
+                version,
+                dense_index,
+            });
+            map.free_slots.add_slot();
+        } else {
+            let taken = map.free_slots.take_lowest();
+            debug_assert_eq!(taken, Some(index));
+            let slot = &mut map.slots[index];
+            slot.version = version;
+            slot.dense_index = dense_index;
+        }
 
         map.values.push(value);
         map.dense_to_slot.push(index);
@@ -174,9 +170,19 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
     /// refers to an object. The slot stays free, or is retired if it passes
     /// [`MAX_REUSABLE_RELEASED_VERSION`].
     ///
-    /// `index` must be the lowest free slot.
+    /// `index` must be the lowest free slot, or `slots.len()` if there is none: that slot is
+    /// added as a free one.
     fn burn_reserved_slot(&mut self, index: usize) {
-        let slot = &mut self.slots[index];
+        let Some(slot) = self.slots.get_mut(index) else {
+            // the skipped version is 1
+            self.slots.push(Slot {
+                version: 2,
+                dense_index: 0,
+            });
+            self.free_slots.add_slot();
+            self.free_slots.insert(index);
+            return;
+        };
         // a free slot's version is even and at most MAX_REUSABLE_RELEASED_VERSION, so adding 2
         // keeps it even (free) and cannot overflow
         slot.version += 2;
