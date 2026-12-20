@@ -364,6 +364,10 @@ impl<'a, T> Iterator for DenseSlotMapIter<'a, T> {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner_iterator.next()
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner_iterator.size_hint()
+    }
 }
 
 pub struct DenseSlotMapIterMut<'a, T> {
@@ -376,6 +380,10 @@ impl<'a, T> Iterator for DenseSlotMapIterMut<'a, T> {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner_iterator.next()
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner_iterator.size_hint()
+    }
 }
 
 pub struct DenseSlotMapDrain<T> {
@@ -387,6 +395,10 @@ impl<T> Iterator for DenseSlotMapDrain<T> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.inner_iterator.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner_iterator.size_hint()
     }
 }
 
@@ -861,6 +873,28 @@ mod tests {
             assert_eq!(map.index_at(position), Some(index));
             assert_eq!(map.iter().nth(position), Some(value));
         }
+    }
+
+    #[test]
+    fn iterators_report_the_number_of_objects_left() {
+        let mut map = DenseSlotMap::<String, DefaultSlotMapIndex>::new();
+        let indices: Vec<_> = (0..5)
+            .map(|item| map.insert(format!("item{item}")))
+            .collect();
+        assert_eq!(map.remove(indices[1]), Some("item1".to_string()));
+        assert_eq!(map.remove(indices[4]), Some("item4".to_string()));
+
+        let mut iter = map.iter();
+        assert_eq!(iter.size_hint(), (3, Some(3)));
+        iter.next();
+        assert_eq!(iter.size_hint(), (2, Some(2)));
+        assert_eq!(iter.by_ref().count(), 2);
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.next(), None);
+
+        assert_eq!(map.iter_with_index().size_hint(), (3, Some(3)));
+        assert_eq!(map.iter_mut().size_hint(), (3, Some(3)));
+        assert_eq!(map.drain().size_hint(), (3, Some(3)));
     }
 
     #[test]

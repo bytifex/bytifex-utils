@@ -25,6 +25,18 @@ where
     assert_eq!(pairs.iter().copied().collect::<HashMap<_, _>>(), *model);
 
     assert!(map.iter().eq(pairs.iter().map(|(_, value)| value)));
+
+    // every iterator knows how many objects it has left
+    let left = (pairs.len(), Some(pairs.len()));
+    assert_eq!(map.iter().size_hint(), left);
+    assert_eq!(map.iter_with_index().size_hint(), left);
+    assert_eq!(map.iter_mut().size_hint(), left);
+    {
+        let mut iter = map.iter();
+        if iter.next().is_some() {
+            assert_eq!(iter.size_hint(), (pairs.len() - 1, Some(pairs.len() - 1)));
+        }
+    }
     assert!(
         map.iter_mut()
             .map(|value| *value)
@@ -104,7 +116,9 @@ where
                 model.retain(|_, value| !value.is_multiple_of(divisor));
             }
             955..956 => {
-                let mut drained: Vec<u32> = map.drain().collect();
+                let drain = map.drain();
+                assert_eq!(drain.size_hint(), (model.len(), Some(model.len())));
+                let mut drained: Vec<u32> = drain.collect();
                 let mut expected: Vec<u32> = model.drain().map(|(_, value)| value).collect();
                 drained.sort_unstable();
                 expected.sort_unstable();
