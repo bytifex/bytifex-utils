@@ -21,5 +21,9 @@ name = "sbo_fn_mut"
 harness = false
 
 [[bench]]
+name = "sbo_vec"
+harness = false
+
+[[bench]]
 name = "slot_map"
 harness = false
