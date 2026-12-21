@@ -1,18 +1,18 @@
 //! Slot map micro benchmarks, DenseSlotMap next to SparseSlotMap: `cargo bench --bench slot_map`
 //!
 //! Every row is one scenario on maps of `N` slots. The runs of the two maps alternate, and the
-//! median of the `RUNS` runs of each map is printed per operation.
+//! median of the runs of each map is printed per operation.
 
-use std::{
-    hint::black_box,
-    time::{Duration, Instant},
-};
+mod harness;
+
+use std::{hint::black_box, time::Instant};
 
 use bytifex_utils::containers::{
     dense_slot_map::DenseSlotMap,
     slot_map::{DefaultSlotMapIndex, SlotMap},
     sparse_slot_map::SparseSlotMap,
 };
+use harness::{Run, bench, header};
 
 type Index = DefaultSlotMapIndex;
 type Dense = DenseSlotMap<u64, Index>;
@@ -23,25 +23,6 @@ trait Map: SlotMap<Value = u64, Index = Index> + 'static {}
 impl<M: SlotMap<Value = u64, Index = Index> + 'static> Map for M {}
 
 const N: usize = 100_000;
-const RUNS: usize = 31;
-
-/// One timed run of a scenario, which leaves its map ready for the next run.
-type Run = Box<dyn FnMut() -> Duration>;
-
-fn bench(name: &str, operations: usize, mut dense: Run, mut sparse: Run) {
-    let mut dense_times = Vec::with_capacity(RUNS);
-    let mut sparse_times = Vec::with_capacity(RUNS);
-    for _ in 0..RUNS {
-        dense_times.push(dense());
-        sparse_times.push(sparse());
-    }
-
-    let [dense, sparse] = [dense_times, sparse_times].map(|mut times| {
-        times.sort();
-        times[RUNS / 2].as_nanos() as f64 / operations as f64
-    });
-    println!("{name:<48} {dense:>9.2} {sparse:>9.2}");
-}
 
 /// Runs the scenario, a function generic over the map, with both maps.
 macro_rules! bench {
@@ -49,8 +30,10 @@ macro_rules! bench {
         bench(
             $name,
             $operations,
-            $scenario::<Dense>($($argument),*),
-            $scenario::<Sparse>($($argument),*),
+            [
+                $scenario::<Dense>($($argument),*),
+                $scenario::<Sparse>($($argument),*),
+            ],
         )
     };
 }
@@ -203,12 +186,7 @@ fn drain<M: Map>() -> Run {
 }
 
 fn main() {
-    println!(
-        "{:<48} {:>9} {:>9}",
-        format!("ns per operation, N = {N}"),
-        "dense",
-        "sparse"
-    );
+    header(&format!("ns per operation, N = {N}"), ["dense", "sparse"]);
 
     bench!("insert", N, insert());
     bench!("insert_with_index", N, insert_with_index());

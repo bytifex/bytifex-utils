@@ -2,17 +2,16 @@
 //!
 //! Every row is one scenario on a `SparseSlotMap` of closures that are reached through their
 //! indices in random order, once for each number of closures in `COUNTS`. The runs of the two
-//! closure types alternate, and the median of the `RUNS` runs of each type is printed per
-//! operation.
+//! closure types alternate, and the median of the runs of each type is printed per operation.
 
-use std::{
-    hint::black_box,
-    time::{Duration, Instant},
-};
+mod harness;
+
+use std::{hint::black_box, time::Instant};
 
 use bytifex_utils::containers::{
     sbo_fn_mut::SboFnMut, slot_map::DefaultSlotMapIndex, sparse_slot_map::SparseSlotMap,
 };
+use harness::{Run, bench, header};
 
 type Index = DefaultSlotMapIndex;
 type Map<C> = SparseSlotMap<C, Index>;
@@ -21,7 +20,6 @@ type Inline = SboFnMut<u64, INLINE_BYTES>;
 
 const INLINE_BYTES: usize = 32;
 const COUNTS: [usize; 2] = [2_000, 100_000];
-const RUNS: usize = 31;
 
 /// A stored closure, boxed or inline.
 trait Closure: 'static {
@@ -57,28 +55,6 @@ fn closure<C: Closure, const WORDS: usize>(value: u64) -> C {
     C::new(move |total| {
         *total += captured.first().unwrap_or(&1) + captured.last().unwrap_or(&1);
     })
-}
-
-/// One timed run of a scenario, which leaves its map ready for the next run.
-type Run = Box<dyn FnMut() -> Duration>;
-
-fn bench(name: &str, operations: usize, mut runs: [Run; 2]) {
-    let mut times: [Vec<Duration>; 2] = Default::default();
-    for _ in 0..RUNS {
-        for (run, times) in runs.iter_mut().zip(&mut times) {
-            times.push(run());
-        }
-    }
-
-    print!("{name:<44}");
-    for mut times in times {
-        times.sort();
-        print!(
-            " {:>9.2}",
-            times[RUNS / 2].as_nanos() as f64 / operations as f64
-        );
-    }
-    println!();
 }
 
 /// The runs of a scenario, a function generic over the closure type, for every closure type.
@@ -204,11 +180,9 @@ fn rows<const WORDS: usize>(count: usize) {
 
 fn main() {
     for count in COUNTS {
-        println!(
-            "{:<44} {:>9} {:>9}",
-            format!("ns per operation, {count} closures"),
-            "boxed",
-            "inline"
+        header(
+            &format!("ns per operation, {count} closures"),
+            ["boxed", "inline"],
         );
 
         rows::<0>(count);
