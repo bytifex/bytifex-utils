@@ -595,11 +595,8 @@ impl<T: fmt::Debug, const N: usize> fmt::Debug for SboVec<T, N> {
 
 impl<T: Clone, const N: usize> Clone for SboVec<T, N> {
     fn clone(&self) -> Self {
-        // pushing one by one keeps the clone valid if a `T::clone` panics
         let mut clone = Self::with_capacity(self.len());
-        for value in self.iter() {
-            clone.push(value.clone());
-        }
+        clone.extend_from_slice(self);
         clone
     }
 }
@@ -615,10 +612,28 @@ impl<T, const N: usize> From<Vec<T>> for SboVec<T, N> {
 
 impl<T, const N: usize> Extend<T> for SboVec<T, N> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        let iter = iter.into_iter();
+        let mut iter = iter.into_iter();
         self.reserve(iter.size_hint().0);
-        for value in iter {
+
+        if let Storage::Inline { len, buf } = &mut self.storage {
+            // the iterator may yield more elements than the lower bound that was reserved
+            for slot in &mut buf[*len..] {
+                let Some(value) = iter.next() else {
+                    return;
+                };
+                slot.write(value);
+                *len += 1;
+            }
+            // the buffer is full, so the next element spills
+            let Some(value) = iter.next() else {
+                return;
+            };
             self.push(value);
+        }
+
+        match &mut self.storage {
+            Storage::Heap(vec) => vec.extend(iter),
+            Storage::Inline { .. } => unreachable!("pushing onto a full buffer spills"),
         }
     }
 }
@@ -1201,9 +1216,20 @@ mod tests {
     }
 
     #[test]
-    fn clone_panic_drops_partial_clone() {
+    fn clone_of_a_short_spilled_vector_is_inline() {
+        let mut vec: SboVec<u32, 2> = (0..5).collect();
+        vec.truncate(2);
+        assert!(vec.spilled());
+
+        let clone = vec.clone();
+        assert!(!clone.spilled());
+        assert_eq!(clone, [0, 1]);
+    }
+
+    /// Clones a vector of three elements, the last of which panics when it is cloned.
+    fn clone_panic_drops_partial_clone<const N: usize>() {
         let drops = Rc::new(Cell::new(0));
-        let mut vec = SboVec::<Tracked, 4>::new();
+        let mut vec = SboVec::<Tracked, N>::new();
         for value in 0..3 {
             vec.push(Tracked::new(value, &drops));
         }
@@ -1217,6 +1243,16 @@ mod tests {
 
         drop(vec);
         assert_eq!(drops.get(), 5);
+    }
+
+    #[test]
+    fn clone_panic_drops_partial_inline_clone() {
+        clone_panic_drops_partial_clone::<4>();
+    }
+
+    #[test]
+    fn clone_panic_drops_partial_spilled_clone() {
+        clone_panic_drops_partial_clone::<2>();
     }
 
     #[test]
@@ -1470,6 +1506,62 @@ mod tests {
         // an iterator without a size hint
         vec.extend((6..10).filter(|_| true));
         assert_eq!(vec, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn extend_without_a_size_hint_fills_the_buffer_before_it_spills() {
+        let mut vec: SboVec<u32, 4> = (0..2).filter(|_| true).collect();
+        assert!(!vec.spilled());
+
+        vec.extend((2..4).filter(|_| true));
+        assert!(!vec.spilled());
+        assert_eq!(vec, [0, 1, 2, 3]);
+
+        vec.extend((4..4).filter(|_| true));
+        assert!(!vec.spilled());
+
+        let mut crossing: SboVec<u32, 4> = (0..2).collect();
+        crossing.extend((2..10).filter(|_| true));
+        assert!(crossing.spilled());
+        assert_eq!(crossing, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn collect_with_a_size_hint_beyond_the_buffer_is_spilled() {
+        let vec: SboVec<u32, 4> = (0..10).collect();
+
+        assert!(vec.spilled());
+        assert_eq!(vec, (0..10).collect::<Vec<_>>());
+    }
+
+    /// Extends a vector from an iterator without a size hint that panics at its fourth
+    /// element.
+    fn extend_panic_keeps_the_appended_elements<const N: usize>() {
+        let drops = Rc::new(Cell::new(0));
+        let mut vec = SboVec::<Tracked, N>::new();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vec.extend((0..6).filter(|_| true).map(|value| {
+                assert_ne!(value, 3, "iterator panicked");
+                Tracked::new(value, &drops)
+            }));
+        }));
+        assert!(result.is_err());
+        assert_eq!(values(&vec), vec![0, 1, 2]);
+        assert_eq!(drops.get(), 0);
+
+        drop(vec);
+        assert_eq!(drops.get(), 3);
+    }
+
+    #[test]
+    fn extend_panic_keeps_the_appended_inline_elements() {
+        extend_panic_keeps_the_appended_elements::<4>();
+    }
+
+    #[test]
+    fn extend_panic_keeps_the_appended_spilled_elements() {
+        extend_panic_keeps_the_appended_elements::<2>();
     }
 
     #[test]
