@@ -25,6 +25,8 @@ const OPERATIONS: usize = 100_000;
 trait List: Clone + 'static {
     fn new() -> Self;
 
+    /// Implementations are inlined, so that a run times the collect and not the copy of a
+    /// vector returned by a separate function.
     fn collected(values: impl Iterator<Item = u64>) -> Self;
 
     fn push(&mut self, value: u64);
@@ -39,6 +41,7 @@ impl List for Vec<u64> {
         Vec::new()
     }
 
+    #[inline]
     fn collected(values: impl Iterator<Item = u64>) -> Self {
         values.collect()
     }
@@ -61,6 +64,7 @@ impl List for Small {
         SboVec::new()
     }
 
+    #[inline]
     fn collected(values: impl Iterator<Item = u64>) -> Self {
         values.collect()
     }

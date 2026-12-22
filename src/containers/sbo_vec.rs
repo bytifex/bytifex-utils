@@ -202,6 +202,8 @@ impl<T, const N: usize> SboVec<T, N> {
     /// # Panics
     ///
     /// Panics if the new capacity overflows `usize` or exceeds `isize::MAX` bytes.
+    // inlined for the reason given at `FromIterator::from_iter`
+    #[inline]
     pub fn reserve(&mut self, additional: usize) {
         match &mut self.storage {
             Storage::Inline { len, .. } => {
@@ -611,6 +613,8 @@ impl<T, const N: usize> From<Vec<T>> for SboVec<T, N> {
 }
 
 impl<T, const N: usize> Extend<T> for SboVec<T, N> {
+    // inlined for the reason given at `FromIterator::from_iter`
+    #[inline]
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         let mut iter = iter.into_iter();
         self.reserve(iter.size_hint().0);
@@ -645,6 +649,10 @@ impl<'a, T: Copy + 'a, const N: usize> Extend<&'a T> for SboVec<T, N> {
 }
 
 impl<T, const N: usize> FromIterator<T> for SboVec<T, N> {
+    // A hint to build the vector where the caller needs it. As a separate function this
+    // returns the vector through a temporary, and copying that out can take longer than
+    // filling a short vector. It only helps if `extend` and `reserve` are inlined as well.
+    #[inline]
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut vec = Self::new();
         vec.extend(iter);
