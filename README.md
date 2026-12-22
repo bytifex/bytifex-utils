@@ -39,16 +39,6 @@ Consider implementing a small buffer optimized Box type
 
 Write a benchmark for SboVec, compare it with Vec
 
-## Iteration
-
-In the bytifex-utils repo, `SboVec` (src/containers/sbo_vec.rs) is about 2 times slower than `Vec` when a spilled vector is cloned or collected. Measured with `cargo bench --bench sbo_vec` (benches/sbo_vec.rs), rows "clone" and "collect the elements, drop" for vectors of 16 elements with 8 inline: clone 73 to 161 ns against 35 to 82 ns for Vec, collect 75 to 194 ns against 32 to 88 ns.
-
-Cause, as far as I read the code: `impl Clone for SboVec` pushes the elements one at a time (a comment says this keeps the clone valid if a `T::clone` panics), and `impl Extend<T>` reserves and then pushes one at a time; `FromIterator` goes through `Extend`. `Vec` copies a slice or uses its specialized collect.
-
-Task: make clone, extend and collect of a spilled `SboVec` use the inner `Vec`'s own `clone` / `extend` (the `Storage::Heap(vec)` variant), and check whether the inline paths can avoid the per-element push as well without losing the panic safety the comment describes. Keep behaviour identical otherwise.
-
-Follow CLAUDE.md and the rust-verify skill: run the existing sbo_vec tests, Miri for 64-bit and i686-unknown-linux-gnu since the file has unsafe code, and the platform clippy targets. Measure before and after with the benchmark pinned to one logical CPU (fast core 0, slow core 4) at high priority, alternating the two binaries, and report the medians. Done when the spilled clone and collect rows are close to Vec's and no inline row got slower.
-
 # DenseSlotMap and SparseSlotMap follow ups
 
 Once downstream has migrated, the three aliases can be removed
