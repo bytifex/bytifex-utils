@@ -5,21 +5,6 @@ use crate::containers::{
     slot_map::{DefaultSlotMapIndex, MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex},
 };
 
-// The old name of `SlotMapIndex`. It has no `#[deprecated]` because rustc does not report uses
-// of a deprecated re-export, and a trait has no other kind of alias.
-pub use crate::containers::slot_map::SlotMapIndex as DenseSlotMapIndex;
-
-#[deprecated(note = "renamed to `containers::slot_map::DefaultSlotMapIndex`")]
-pub type DefaultDenseSlotMapIndex = DefaultSlotMapIndex;
-
-#[deprecated(note = "renamed to `slot_map_index!`")]
-#[macro_export]
-macro_rules! dense_slot_map_index {
-    ($($declaration:tt)*) => {
-        $crate::slot_map_index!($($declaration)*);
-    };
-}
-
 struct Slot {
     version: isize,
     /// Position of the object in `values`; meaningful only while the slot is live (odd version).
