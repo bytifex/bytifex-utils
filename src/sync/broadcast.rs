@@ -8,7 +8,7 @@ use std::{
     task::{Poll, Waker},
 };
 
-use crate::containers::{dense_slot_map::DenseSlotMap, sbo_vec::SboVec};
+use crate::containers::{dense_slot_map::DenseSlotMap, sbo_vec::SboVec, slot_map::SlotMapIndex};
 
 use super::{
     types::{ArcMutex, arc_mutex_new},
@@ -69,11 +69,9 @@ impl<T> Clone for ReceiverSubscription<T> {
     }
 }
 
-crate::slot_map_index!(struct ReceiverSubscriptionIndex);
-
 struct ReceiverSubscriptionList<T> {
-    subscriptions: ArcMutex<DenseSlotMap<ReceiverSubscription<T>, ReceiverSubscriptionIndex>>,
-    to_be_removed: ArcMutex<Vec<ReceiverSubscriptionIndex>>,
+    subscriptions: ArcMutex<DenseSlotMap<ReceiverSubscription<T>>>,
+    to_be_removed: ArcMutex<Vec<SlotMapIndex<ReceiverSubscription<T>>>>,
 }
 
 impl<T> Clone for ReceiverSubscriptionList<T> {
@@ -119,7 +117,7 @@ where
     TargetType: 'static,
 {
     receiver_subscriptions: ReceiverSubscriptionList<T>,
-    queue_id: ReceiverSubscriptionIndex,
+    queue_id: SlotMapIndex<ReceiverSubscription<T>>,
     queue: ReceiverQueue<TargetType>,
     filter_map_fn: Arc<dyn FilterMapFn<T, TargetType>>,
     usage_counter_watcher: UsageCounterWatcher,

@@ -2,7 +2,7 @@ use std::mem::DropGuard;
 
 use crate::containers::{
     free_slots::{FreeSlots, MaybeOccupiedSlots, MaybeOccupiedWord, SetBits},
-    slot_map::{DefaultSlotMapIndex, MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex},
+    slot_map::{MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex},
 };
 
 struct Slot<T> {
@@ -95,7 +95,7 @@ struct OccupiedSlots<'a, Slots> {
 }
 
 impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
-    type Item = (DefaultSlotMapIndex, Slots::Value);
+    type Item = (SlotMapIndex, Slots::Value);
 
     fn next(&mut self) -> Option<Self::Item> {
         // stops before the free slots that may follow the last occupied one
@@ -104,7 +104,7 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
             // the others are cached free slots and retired ones
             if let Some((version, value)) = self.slots.value_at(index) {
                 self.remaining -= 1;
-                return Some((DefaultSlotMapIndex { index, version }, value));
+                return Some((SlotMapIndex::new(index, version), value));
             }
         }
 
@@ -128,10 +128,7 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
                     let first = slots.start;
                     for (offset, (version, value)) in self.slots.values_in(slots).enumerate() {
                         if let Some(value) = value {
-                            let index = DefaultSlotMapIndex {
-                                index: first + offset,
-                                version,
-                            };
+                            let index = SlotMapIndex::new(first + offset, version);
                             accumulator = f(accumulator, (index, value));
                         }
                     }
@@ -139,7 +136,7 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
                 MaybeOccupiedWord::Part(slots) => {
                     for index in slots {
                         if let Some((version, value)) = self.slots.value_at(index) {
-                            let index = DefaultSlotMapIndex { index, version };
+                            let index = SlotMapIndex::new(index, version);
                             accumulator = f(accumulator, (index, value));
                         }
                     }
@@ -156,6 +153,12 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
 /// Handles point to slots. Iteration visits the occupied slots in slot order and skips the
 /// free ones, so it is not creation order once slots have been reused.
 ///
+/// # Indices
+///
+/// The map hands out [`SlotMapIndex<Tag>`](SlotMapIndex) and accepts no index with another
+/// tag. `Tag` is `T` unless another type is given, e.g. to tell two maps of the same objects
+/// apart, or [`AnyType`](crate::containers::slot_map::AnyType) for indices without a type.
+///
 /// # Deterministic indices
 ///
 /// An insertion reuses the free slot with the lowest index, and adds a slot only if none is
@@ -163,7 +166,8 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
 /// on the objects, their type, the initial capacity or the size of the free slot cache. If the
 /// same operations are applied to two maps, even ones with different object types, they return
 /// the same indices and iterate in the same order. An index from one map can then be used with
-/// the other, e.g. to keep the columns of a struct-of-arrays in separate maps.
+/// the other (after a [`cast`](SlotMapIndex::cast), if their tags differ), e.g. to keep the
+/// columns of a struct-of-arrays in separate maps.
 ///
 /// "The same operations" means the same calls in the same order, with the same indices, and
 /// the same outcomes where the caller decides them: whether an
@@ -178,25 +182,25 @@ impl<Slots: SlotValues> Iterator for OccupiedSlots<'_, Slots> {
 /// again and again, uses the cache only. A larger cache also serves longer runs of removals
 /// that are followed by as many insertions, and takes `FREE_CACHE_SIZE` more machine words in
 /// the map; `0` turns the cache off. The size does not change the indices the map returns.
-pub struct SparseSlotMap<T, IndexType, const FREE_CACHE_SIZE: usize = 16> {
+pub struct SparseSlotMap<T, Tag: ?Sized = T, const FREE_CACHE_SIZE: usize = 16> {
     slots: Vec<Slot<T>>,
     free_slots: FreeSlots<FREE_CACHE_SIZE>,
     /// The number of occupied slots.
     len: usize,
-    _marker: std::marker::PhantomData<IndexType>,
+    /// A function pointer type, so that the map does not depend on the auto traits or the
+    /// size of the tag.
+    _marker: std::marker::PhantomData<fn() -> Tag>,
 }
 
-impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize> Default
-    for SparseSlotMap<T, IndexType, FREE_CACHE_SIZE>
+impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> Default
+    for SparseSlotMap<T, Tag, FREE_CACHE_SIZE>
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
-    SparseSlotMap<T, IndexType, FREE_CACHE_SIZE>
-{
+impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> SparseSlotMap<T, Tag, FREE_CACHE_SIZE> {
     pub fn new() -> Self {
         Self::with_capacity(0)
     }
@@ -210,7 +214,7 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
         }
     }
 
-    pub fn insert(&mut self, value: T) -> IndexType {
+    pub fn insert(&mut self, value: T) -> SlotMapIndex<Tag> {
         let (index, version) = match self.free_slots.take_lowest() {
             Some(index) => {
                 let slot = &mut self.slots[index];
@@ -233,7 +237,7 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
         };
         self.len += 1;
 
-        DefaultSlotMapIndex { index, version }.into()
+        SlotMapIndex::new(index, version)
     }
 
     /// Inserts the object returned by `f` and returns its index and a reference to it.
@@ -242,15 +246,15 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
     /// panics, nothing is inserted, and the index `f` got never refers to an object.
     pub fn insert_with_index<ErrorType>(
         &mut self,
-        f: impl FnOnce(&IndexType) -> Result<T, ErrorType>,
-    ) -> Result<(IndexType, &T), ErrorType> {
+        f: impl FnOnce(&SlotMapIndex<Tag>) -> Result<T, ErrorType>,
+    ) -> Result<(SlotMapIndex<Tag>, &T), ErrorType> {
         // The lowest free slot, or else a fresh one, which is `slots.len()` and is not added
         // before `f` has returned.
         let (index, version) = match self.free_slots.lowest() {
             Some(index) => (index, self.slots[index].version + 1),
             None => (self.slots.len(), 1),
         };
-        let map_index: IndexType = DefaultSlotMapIndex { index, version }.into();
+        let map_index = SlotMapIndex::new(index, version);
 
         // `f` sees the handle before the slot is committed and may keep a copy of it. If `f`
         // fails or panics, the guard burns that version so it is never issued again.
@@ -302,8 +306,7 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
 
     /// Removes the object `index` points to and returns it, or `None` if `index` does not
     /// point to a live object.
-    pub fn remove(&mut self, index: IndexType) -> Option<T> {
-        let index: DefaultSlotMapIndex = index.into();
+    pub fn remove(&mut self, index: SlotMapIndex<Tag>) -> Option<T> {
         let slot = self.slots.get(index.index)?;
         if slot.version != index.version {
             return None;
@@ -330,8 +333,7 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
         Some(value)
     }
 
-    pub fn get(&self, index: IndexType) -> Option<&T> {
-        let index: DefaultSlotMapIndex = index.into();
+    pub fn get(&self, index: SlotMapIndex<Tag>) -> Option<&T> {
         let slot = self.slots.get(index.index)?;
         if slot.version == index.version {
             slot.value.as_ref()
@@ -340,8 +342,7 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
         }
     }
 
-    pub fn get_mut(&mut self, index: IndexType) -> Option<&mut T> {
-        let index: DefaultSlotMapIndex = index.into();
+    pub fn get_mut(&mut self, index: SlotMapIndex<Tag>) -> Option<&mut T> {
         let slot = self.slots.get_mut(index.index)?;
         if slot.version == index.version {
             slot.value.as_mut()
@@ -371,9 +372,9 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
 
     /// Iterates over the objects together with their handles, in the same order as
     /// [`iter`](Self::iter).
-    pub fn iter_with_index(&self) -> impl Iterator<Item = (IndexType, &T)> {
+    pub fn iter_with_index(&self) -> impl Iterator<Item = (SlotMapIndex<Tag>, &T)> {
         self.occupied_slots()
-            .map(|(index, value)| (index.into(), value))
+            .map(|(index, value)| (index.cast(), value))
     }
 
     fn occupied_slots(&self) -> OccupiedSlots<'_, &[Slot<T>]> {
@@ -389,8 +390,8 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
     /// the kept objects stay in that order.
     ///
     /// ```
-    /// # use bytifex_utils::containers::{slot_map::DefaultSlotMapIndex, sparse_slot_map::SparseSlotMap};
-    /// let mut map = SparseSlotMap::<u32, DefaultSlotMapIndex>::new();
+    /// # use bytifex_utils::containers::sparse_slot_map::SparseSlotMap;
+    /// let mut map = SparseSlotMap::<u32>::new();
     /// for value in 0..10 {
     ///     map.insert(value);
     /// }
@@ -418,7 +419,7 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize>
     /// Each object is removed when the iterator yields it, and dropping the iterator removes
     /// the rest. If the iterator is leaked instead (with [`std::mem::forget`]), the objects it
     /// has not yielded stay in the map.
-    pub fn drain(&mut self) -> SparseSlotMapDrain<'_, T, IndexType, FREE_CACHE_SIZE> {
+    pub fn drain(&mut self) -> SparseSlotMapDrain<'_, T, Tag, FREE_CACHE_SIZE> {
         SparseSlotMapDrain {
             word_indices: 0..self.free_slots.word_count(),
             current_word: SetBits::default(),
@@ -485,16 +486,16 @@ impl<'a, T> Iterator for SparseSlotMapIterMut<'a, T> {
     }
 }
 
-pub struct SparseSlotMapDrain<'a, T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize> {
-    map: &'a mut SparseSlotMap<T, IndexType, FREE_CACHE_SIZE>,
+pub struct SparseSlotMapDrain<'a, T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> {
+    map: &'a mut SparseSlotMap<T, Tag, FREE_CACHE_SIZE>,
     /// The bitmap words after the current one.
     word_indices: std::ops::Range<usize>,
     /// The slots of the current word that may be occupied and have not been visited.
     current_word: SetBits,
 }
 
-impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize> Iterator
-    for SparseSlotMapDrain<'_, T, IndexType, FREE_CACHE_SIZE>
+impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> Iterator
+    for SparseSlotMapDrain<'_, T, Tag, FREE_CACHE_SIZE>
 {
     type Item = T;
 
@@ -522,8 +523,8 @@ impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize> Iterator
     }
 }
 
-impl<T, IndexType: SlotMapIndex, const FREE_CACHE_SIZE: usize> Drop
-    for SparseSlotMapDrain<'_, T, IndexType, FREE_CACHE_SIZE>
+impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> Drop
+    for SparseSlotMapDrain<'_, T, Tag, FREE_CACHE_SIZE>
 {
     fn drop(&mut self) {
         // removes the objects that were not yielded
@@ -537,16 +538,18 @@ mod tests {
 
     use crate::infallible::UnwrapInfallible;
 
+    use crate::containers::slot_map::AnyType;
+
     use super::*;
 
-    type Map<T> = SparseSlotMap<T, DefaultSlotMapIndex>;
+    type Map<T> = SparseSlotMap<T, AnyType>;
 
-    fn handle(index: usize, version: isize) -> DefaultSlotMapIndex {
-        DefaultSlotMapIndex { index, version }
+    fn handle(index: usize, version: isize) -> SlotMapIndex {
+        SlotMapIndex::new(index, version)
     }
 
     /// A map with the objects "item0", "item1", ... and their indices.
-    fn items(count: usize) -> (Map<String>, Vec<DefaultSlotMapIndex>) {
+    fn items(count: usize) -> (Map<String>, Vec<SlotMapIndex>) {
         let mut map = Map::new();
         let indices = (0..count)
             .map(|item| map.insert(format!("item{item}")))
@@ -621,14 +624,14 @@ mod tests {
         assert_eq!(map.get(handle(2, 1)), None);
         assert_eq!(map.get_mut(handle(2, 1)), None);
         assert_eq!(map.remove(handle(2, 1)), None);
-        assert_eq!(map.get(DefaultSlotMapIndex::invalid()), None);
+        assert_eq!(map.get(SlotMapIndex::invalid()), None);
     }
 
     #[test]
     fn insert_with_index_passes_the_index_it_returns() {
         let mut map = Map::<String>::new();
 
-        let mut seen = DefaultSlotMapIndex::invalid();
+        let mut seen = SlotMapIndex::invalid();
         let (index, value) = map
             .insert_with_index(|index| {
                 seen = *index;
@@ -643,8 +646,8 @@ mod tests {
     }
 
     /// Calls `insert_with_index` with a callback that leaks its handle and then fails.
-    fn leak_handle_and_fail(map: &mut Map<String>) -> DefaultSlotMapIndex {
-        let mut leaked = DefaultSlotMapIndex::invalid();
+    fn leak_handle_and_fail(map: &mut Map<String>) -> SlotMapIndex {
+        let mut leaked = SlotMapIndex::invalid();
         let result = map.insert_with_index(|index| {
             leaked = *index;
             Err::<String, ()>(())
@@ -691,7 +694,7 @@ mod tests {
     fn panicking_insert_with_index_burns_handle() {
         let mut map = Map::<String>::new();
 
-        let mut leaked = DefaultSlotMapIndex::invalid();
+        let mut leaked = SlotMapIndex::invalid();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = map.insert_with_index(|index| -> Result<String, ()> {
                 leaked = *index;
@@ -869,7 +872,7 @@ mod tests {
     #[test]
     fn fold_continues_where_next_stopped() {
         // with a cache of 2, the other free slots are in the bitmap
-        let mut map = SparseSlotMap::<usize, DefaultSlotMapIndex, 2>::new();
+        let mut map = SparseSlotMap::<usize, AnyType, 2>::new();
         let indices: Vec<_> = (0..300).map(|value| map.insert(value)).collect();
         // Word 0 gets a cached free slot and word 1 a retired slot, which leaves both without a
         // free slot in the bitmap, like word 3. Word 2 gets free slots, and so does the last
@@ -1096,9 +1099,9 @@ mod tests {
     fn random_operations_match_a_model() {
         let mut rng = fastrand::Rng::with_seed(0x5107);
         let mut map = Map::<u32>::new();
-        let mut other = SparseSlotMap::<(), DefaultSlotMapIndex, 3>::with_capacity(300);
+        let mut other = SparseSlotMap::<(), AnyType, 3>::with_capacity(300);
         // the live objects by slot
-        let mut model = BTreeMap::<usize, (DefaultSlotMapIndex, u32)>::new();
+        let mut model = BTreeMap::<usize, (SlotMapIndex, u32)>::new();
         let mut slot_count = 0;
         let mut issued = Vec::new();
 
@@ -1126,7 +1129,7 @@ mod tests {
                     issued.push(index);
                 }
                 500..550 => {
-                    let mut leaked = DefaultSlotMapIndex::invalid();
+                    let mut leaked = SlotMapIndex::invalid();
                     let result = map.insert_with_index(|index| {
                         leaked = *index;
                         Err::<u32, ()>(())

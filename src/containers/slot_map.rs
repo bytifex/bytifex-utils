@@ -1,3 +1,10 @@
+use std::{
+    cmp::Ordering,
+    fmt,
+    hash::{Hash, Hasher},
+    marker::PhantomData,
+};
+
 /// A map that stores each object in a slot and returns an index that refers to that object
 /// only: once the object is removed, its index refers to nothing, even when the slot is reused.
 ///
@@ -6,7 +13,8 @@
 /// An insertion uses the free slot with the lowest index, and adds a slot only if none is free.
 /// The indices therefore depend only on the sequence of operations: maps that get the same
 /// operations return the same indices, whatever their implementation, object type, initial
-/// capacity or other settings, and an index from one of them can be used with the others.
+/// capacity or other settings, and an index from one of them can be used with the others
+/// (after a [`cast`](SlotMapIndex::cast), if their tags differ).
 ///
 /// "The same operations" means the same calls in the same order, with the same indices, and
 /// the same outcomes where the caller decides them: whether an
@@ -17,11 +25,12 @@
 pub trait SlotMap: Default {
     /// The type of the stored objects.
     type Value;
-    type Index: SlotMapIndex;
+    /// The tag of the map's indices, see [`SlotMapIndex`].
+    type Tag: ?Sized;
 
     fn with_capacity(capacity: usize) -> Self;
 
-    fn insert(&mut self, value: Self::Value) -> Self::Index;
+    fn insert(&mut self, value: Self::Value) -> SlotMapIndex<Self::Tag>;
 
     /// Inserts the object returned by `f` and returns its index and a reference to it.
     ///
@@ -29,16 +38,16 @@ pub trait SlotMap: Default {
     /// panics, nothing is inserted, and the index `f` got never refers to an object.
     fn insert_with_index<ErrorType>(
         &mut self,
-        f: impl FnOnce(&Self::Index) -> Result<Self::Value, ErrorType>,
-    ) -> Result<(Self::Index, &Self::Value), ErrorType>;
+        f: impl FnOnce(&SlotMapIndex<Self::Tag>) -> Result<Self::Value, ErrorType>,
+    ) -> Result<(SlotMapIndex<Self::Tag>, &Self::Value), ErrorType>;
 
     /// Removes the object `index` points to and returns it, or `None` if `index` does not
     /// point to a live object.
-    fn remove(&mut self, index: Self::Index) -> Option<Self::Value>;
+    fn remove(&mut self, index: SlotMapIndex<Self::Tag>) -> Option<Self::Value>;
 
-    fn get(&self, index: Self::Index) -> Option<&Self::Value>;
+    fn get(&self, index: SlotMapIndex<Self::Tag>) -> Option<&Self::Value>;
 
-    fn get_mut(&mut self, index: Self::Index) -> Option<&mut Self::Value>;
+    fn get_mut(&mut self, index: SlotMapIndex<Self::Tag>) -> Option<&mut Self::Value>;
 
     fn iter(&self) -> impl Iterator<Item = &Self::Value>;
 
@@ -47,7 +56,7 @@ pub trait SlotMap: Default {
 
     /// Iterates over the objects together with their indices, in the same order as
     /// [`iter`](Self::iter).
-    fn iter_with_index(&self) -> impl Iterator<Item = (Self::Index, &Self::Value)>;
+    fn iter_with_index(&self) -> impl Iterator<Item = (SlotMapIndex<Self::Tag>, &Self::Value)>;
 
     /// Keeps only the objects for which `keep` returns `true` and removes the others. `keep`
     /// is called exactly once for each object, in iteration order.
@@ -67,44 +76,42 @@ pub trait SlotMap: Default {
     }
 }
 
-/// Implements [`SlotMap`] for the map type `$map<T, IndexType, FREE_CACHE_SIZE>` by calling its
+/// Implements [`SlotMap`] for the map type `$map<T, Tag, FREE_CACHE_SIZE>` by calling its
 /// inherent methods, which have the names and signatures of the trait's.
 macro_rules! impl_slot_map {
     ($map:ident) => {
         // In every body, the call resolves to the inherent method: inherent methods take
         // precedence over trait methods of the same name.
-        impl<T, IndexType, const FREE_CACHE_SIZE: usize> $crate::containers::slot_map::SlotMap
-            for $map<T, IndexType, FREE_CACHE_SIZE>
-        where
-            IndexType: $crate::containers::slot_map::SlotMapIndex,
+        impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> $crate::containers::slot_map::SlotMap
+            for $map<T, Tag, FREE_CACHE_SIZE>
         {
             type Value = T;
-            type Index = IndexType;
+            type Tag = Tag;
 
             fn with_capacity(capacity: usize) -> Self {
                 Self::with_capacity(capacity)
             }
 
-            fn insert(&mut self, value: T) -> IndexType {
+            fn insert(&mut self, value: T) -> $crate::containers::slot_map::SlotMapIndex<Tag> {
                 self.insert(value)
             }
 
             fn insert_with_index<ErrorType>(
                 &mut self,
-                f: impl FnOnce(&IndexType) -> Result<T, ErrorType>,
-            ) -> Result<(IndexType, &T), ErrorType> {
+                f: impl FnOnce(&$crate::containers::slot_map::SlotMapIndex<Tag>) -> Result<T, ErrorType>,
+            ) -> Result<($crate::containers::slot_map::SlotMapIndex<Tag>, &T), ErrorType> {
                 self.insert_with_index(f)
             }
 
-            fn remove(&mut self, index: IndexType) -> Option<T> {
+            fn remove(&mut self, index: $crate::containers::slot_map::SlotMapIndex<Tag>) -> Option<T> {
                 self.remove(index)
             }
 
-            fn get(&self, index: IndexType) -> Option<&T> {
+            fn get(&self, index: $crate::containers::slot_map::SlotMapIndex<Tag>) -> Option<&T> {
                 self.get(index)
             }
 
-            fn get_mut(&mut self, index: IndexType) -> Option<&mut T> {
+            fn get_mut(&mut self, index: $crate::containers::slot_map::SlotMapIndex<Tag>) -> Option<&mut T> {
                 self.get_mut(index)
             }
 
@@ -116,7 +123,7 @@ macro_rules! impl_slot_map {
                 self.iter_mut()
             }
 
-            fn iter_with_index(&self) -> impl Iterator<Item = (IndexType, &T)> {
+            fn iter_with_index(&self) -> impl Iterator<Item = ($crate::containers::slot_map::SlotMapIndex<Tag>, &T)> {
                 self.iter_with_index()
             }
 
@@ -140,75 +147,113 @@ macro_rules! impl_slot_map {
 }
 pub(crate) use impl_slot_map;
 
-pub trait SlotMapIndex: Sized + Into<DefaultSlotMapIndex> + From<DefaultSlotMapIndex> {
-    fn invalid() -> Self;
-    fn invalidate(&mut self) -> Self;
-}
+/// The tag of a [`SlotMapIndex`] that is not tied to a type.
+pub enum AnyType {}
 
-impl<IndexType> SlotMapIndex for IndexType
-where
-    IndexType: From<DefaultSlotMapIndex> + Into<DefaultSlotMapIndex>,
-{
-    fn invalid() -> Self {
-        DefaultSlotMapIndex::invalid().into()
-    }
-
-    fn invalidate(&mut self) -> Self {
-        let mut id = Self::invalid();
-        std::mem::swap(&mut id, self);
-
-        id
-    }
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct DefaultSlotMapIndex {
+/// Refers to one object in a slot map, or to nothing once that object has been removed.
+///
+/// `Tag` tells the indices of different maps apart at compile time: a map accepts only the
+/// indices with its own tag, which is the type of its objects unless another one is given.
+/// Any type can be a tag. It is never stored, and the index is `Copy`, `Send`, `Sync`,
+/// comparable and hashable whatever the tag is.
+///
+/// ```
+/// # use bytifex_utils::containers::{dense_slot_map::DenseSlotMap, slot_map::SlotMapIndex};
+/// struct Transform(f32);
+///
+/// let mut transforms = DenseSlotMap::<Transform>::new();
+/// let index: SlotMapIndex<Transform> = transforms.insert(Transform(1.5));
+///
+/// assert_eq!(transforms.get(index).map(|transform| transform.0), Some(1.5));
+/// ```
+pub struct SlotMapIndex<Tag: ?Sized = AnyType> {
     pub(crate) index: usize,
     pub(crate) version: isize,
+    /// A function pointer type, so that the index does not depend on the auto traits or the
+    /// size of the tag.
+    _tag: PhantomData<fn() -> Tag>,
 }
 
-/// Declares a newtype wrapping [`DefaultSlotMapIndex`] with the `From`/`Into` impls
-/// required by [`SlotMapIndex`].
-///
-/// Usable both inside and outside this crate, e.g.:
-/// ```
-/// bytifex_utils::slot_map_index!(struct MyIndex);
-/// bytifex_utils::slot_map_index!(pub struct MyPublicIndex);
-/// ```
-#[macro_export]
-macro_rules! slot_map_index {
-    ($(#[$meta:meta])* $vis:vis struct $name:ident) => {
-        $(#[$meta])*
-        #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-        $vis struct $name($crate::containers::slot_map::DefaultSlotMapIndex);
-
-        impl ::std::convert::From<$name> for $crate::containers::slot_map::DefaultSlotMapIndex {
-            fn from(index: $name) -> $crate::containers::slot_map::DefaultSlotMapIndex {
-                index.0
-            }
-        }
-
-        impl ::std::convert::From<$crate::containers::slot_map::DefaultSlotMapIndex> for $name {
-            fn from(index: $crate::containers::slot_map::DefaultSlotMapIndex) -> Self {
-                Self(index)
-            }
-        }
-    };
-}
-
-impl DefaultSlotMapIndex {
-    pub fn invalid() -> Self {
+impl<Tag: ?Sized> SlotMapIndex<Tag> {
+    pub(crate) fn new(index: usize, version: isize) -> Self {
         Self {
-            index: 0,
-            version: -1,
+            index,
+            version,
+            _tag: PhantomData,
         }
     }
 
-    pub fn invalidate(&mut self) -> Self {
-        let mut id = Self::invalid();
-        std::mem::swap(&mut id, self);
+    /// An index that never refers to an object.
+    pub fn invalid() -> Self {
+        Self::new(0, -1)
+    }
 
-        id
+    /// Replaces the index with an [invalid](Self::invalid) one and returns what it was.
+    pub fn invalidate(&mut self) -> Self {
+        std::mem::replace(self, Self::invalid())
+    }
+
+    /// Returns the same index with another tag, for a map that got the same operations as
+    /// the one the index is from.
+    ///
+    /// ```
+    /// # use bytifex_utils::containers::dense_slot_map::DenseSlotMap;
+    /// let mut names = DenseSlotMap::<&str>::new();
+    /// let mut ages = DenseSlotMap::<u32>::new();
+    ///
+    /// let index = names.insert("Ada");
+    /// ages.insert(36);
+    ///
+    /// assert_eq!(ages.get(index.cast()), Some(&36));
+    /// ```
+    pub fn cast<Other: ?Sized>(self) -> SlotMapIndex<Other> {
+        SlotMapIndex::new(self.index, self.version)
+    }
+}
+
+// The traits are implemented by hand, because deriving them would require them of the tag.
+
+impl<Tag: ?Sized> Clone for SlotMapIndex<Tag> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Tag: ?Sized> Copy for SlotMapIndex<Tag> {}
+
+impl<Tag: ?Sized> PartialEq for SlotMapIndex<Tag> {
+    fn eq(&self, other: &Self) -> bool {
+        (self.index, self.version) == (other.index, other.version)
+    }
+}
+
+impl<Tag: ?Sized> Eq for SlotMapIndex<Tag> {}
+
+impl<Tag: ?Sized> PartialOrd for SlotMapIndex<Tag> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<Tag: ?Sized> Ord for SlotMapIndex<Tag> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.index, self.version).cmp(&(other.index, other.version))
+    }
+}
+
+impl<Tag: ?Sized> Hash for SlotMapIndex<Tag> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
+        self.version.hash(state);
+    }
+}
+
+impl<Tag: ?Sized> fmt::Debug for SlotMapIndex<Tag> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotMapIndex")
+            .field("index", &self.index)
+            .field("version", &self.version)
+            .finish()
     }
 }
 
@@ -219,3 +264,117 @@ impl DefaultSlotMapIndex {
 /// version would eventually repeat an old one, letting a stale handle match a recycled slot
 /// (ABA). Slots past this limit are retired, i.e. never reused.
 pub(crate) const MAX_REUSABLE_RELEASED_VERSION: isize = isize::MAX - 3;
+
+#[cfg(test)]
+mod tests {
+    use std::{any::TypeId, collections::HashSet, rc::Rc};
+
+    use crate::containers::{dense_slot_map::DenseSlotMap, sparse_slot_map::SparseSlotMap};
+
+    use super::*;
+
+    /// A tag that implements no trait.
+    struct Opaque;
+
+    fn tag_of<M>(_map: &M) -> TypeId
+    where
+        M: SlotMap,
+        M::Tag: 'static,
+    {
+        TypeId::of::<M::Tag>()
+    }
+
+    #[test]
+    fn tag_is_the_object_type_unless_another_is_given() {
+        assert_eq!(
+            tag_of(&DenseSlotMap::<String>::new()),
+            TypeId::of::<String>()
+        );
+        assert_eq!(
+            tag_of(&SparseSlotMap::<String>::new()),
+            TypeId::of::<String>()
+        );
+        assert_eq!(
+            tag_of(&DenseSlotMap::<String, Opaque>::new()),
+            TypeId::of::<Opaque>()
+        );
+        assert_eq!(
+            tag_of(&SparseSlotMap::<String, str, 2>::new()),
+            TypeId::of::<str>()
+        );
+
+        assert_eq!(
+            TypeId::of::<SlotMapIndex>(),
+            TypeId::of::<SlotMapIndex<AnyType>>()
+        );
+    }
+
+    #[test]
+    fn index_requires_no_trait_of_its_tag() {
+        fn assert_traits<T: Copy + Ord + Hash + fmt::Debug + Send + Sync>() {}
+
+        assert_traits::<SlotMapIndex<Opaque>>();
+        // neither `Send` nor `Sync`
+        assert_traits::<SlotMapIndex<Rc<()>>>();
+        // unsized
+        assert_traits::<SlotMapIndex<str>>();
+        assert_traits::<SlotMapIndex<dyn Fn()>>();
+    }
+
+    #[test]
+    fn maps_require_no_trait_of_their_tag() {
+        fn assert_send_and_sync<T: Send + Sync>() {}
+
+        assert_send_and_sync::<DenseSlotMap<u32, Rc<()>>>();
+        assert_send_and_sync::<SparseSlotMap<u32, Rc<()>>>();
+    }
+
+    #[test]
+    fn indices_compare_by_slot_and_then_by_version() {
+        let index = SlotMapIndex::<Opaque>::new;
+
+        assert_eq!(index(1, 3), index(1, 3));
+        assert_ne!(index(1, 3), index(1, 5));
+        assert_ne!(index(1, 3), index(2, 3));
+        assert!(index(1, 3) < index(1, 5));
+        assert!(index(1, 5) < index(2, 1));
+
+        let distinct: HashSet<_> = [index(1, 3), index(1, 3), index(1, 5)].into();
+        assert_eq!(distinct.len(), 2);
+    }
+
+    #[test]
+    fn debug_shows_the_slot_and_the_version() {
+        assert_eq!(
+            format!("{:?}", SlotMapIndex::<Opaque>::new(4, 7)),
+            "SlotMapIndex { index: 4, version: 7 }"
+        );
+    }
+
+    #[test]
+    fn cast_index_refers_to_the_same_slot_of_another_map() {
+        let mut names = DenseSlotMap::<&str>::new();
+        let mut ages = SparseSlotMap::<u32>::new();
+        names.insert("Ada");
+        ages.insert(36);
+        let name = names.insert("Grace");
+        let age = ages.insert(45);
+
+        assert_eq!(ages.get(name.cast()), Some(&45));
+        assert_eq!(names.get(age.cast()), Some(&"Grace"));
+        assert_eq!(name.cast(), age);
+        assert_eq!(name.cast::<u32>().cast(), name);
+    }
+
+    #[test]
+    fn invalidate_returns_the_index_and_leaves_an_invalid_one() {
+        let mut map = DenseSlotMap::<u32>::new();
+        let original = map.insert(7);
+        let mut index = original;
+
+        assert_eq!(index.invalidate(), original);
+        assert_eq!(index, SlotMapIndex::invalid());
+        assert_eq!(map.get(index), None);
+        assert_eq!(map.get(original), Some(&7));
+    }
+}

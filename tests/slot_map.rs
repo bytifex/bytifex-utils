@@ -1,22 +1,26 @@
-use std::{collections::HashMap, fmt::Debug, hash::Hash};
+use std::collections::HashMap;
 
 use bytifex_utils::{
-    containers::{dense_slot_map::DenseSlotMap, slot_map::SlotMap, sparse_slot_map::SparseSlotMap},
+    containers::{
+        dense_slot_map::DenseSlotMap,
+        slot_map::{SlotMap, SlotMapIndex},
+        sparse_slot_map::SparseSlotMap,
+    },
     infallible::UnwrapInfallible,
 };
 
-bytifex_utils::slot_map_index!(struct TestIndex);
+/// The tag of the indices, which needs no trait for them to be compared, hashed or printed.
+struct TestTag;
 
 const STEPS: u32 = 10_000;
 
 /// Checks that the map iterates over exactly the objects of `model`, in the same order with
 /// each of its iterators.
-fn check_iteration<M>(map: &mut M, model: &HashMap<M::Index, u32>)
+fn check_iteration<M>(map: &mut M, model: &HashMap<SlotMapIndex<M::Tag>, u32>)
 where
     M: SlotMap<Value = u32>,
-    M::Index: Copy + Eq + Hash + Debug,
 {
-    let pairs: Vec<(M::Index, u32)> = map
+    let pairs: Vec<(SlotMapIndex<M::Tag>, u32)> = map
         .iter_with_index()
         .map(|(index, value)| (index, *value))
         .collect();
@@ -46,15 +50,14 @@ where
 
 /// Applies the random operations chosen by `seed` to a new map and to a model of it, and checks
 /// the map against the model. Returns every index the map handed out, in order.
-fn run_random_operations<M>(seed: u64, capacity: Option<usize>) -> Vec<M::Index>
+fn run_random_operations<M>(seed: u64, capacity: Option<usize>) -> Vec<SlotMapIndex<M::Tag>>
 where
     M: SlotMap<Value = u32>,
-    M::Index: Copy + Eq + Hash + Debug,
 {
     let mut rng = fastrand::Rng::with_seed(seed);
     let mut map = capacity.map_or_else(M::default, M::with_capacity);
     // the live objects
-    let mut model = HashMap::<M::Index, u32>::new();
+    let mut model = HashMap::<SlotMapIndex<M::Tag>, u32>::new();
     let mut issued = Vec::new();
 
     for step in 0..STEPS {
@@ -140,8 +143,8 @@ where
 
 #[test]
 fn dense_and_sparse_maps_behave_alike_and_return_the_same_indices() {
-    type Dense = DenseSlotMap<u32, TestIndex>;
-    type Sparse = SparseSlotMap<u32, TestIndex>;
+    type Dense = DenseSlotMap<u32, TestTag>;
+    type Sparse = SparseSlotMap<u32, TestTag>;
 
     for seed in 0..4 {
         let dense = run_random_operations::<Dense>(seed, None);
@@ -155,19 +158,19 @@ fn dense_and_sparse_maps_behave_alike_and_return_the_same_indices() {
 
         // nor does the size of the free slot cache
         assert_eq!(
-            run_random_operations::<DenseSlotMap<u32, TestIndex, 0>>(seed, None),
+            run_random_operations::<DenseSlotMap<u32, TestTag, 0>>(seed, None),
             dense
         );
         assert_eq!(
-            run_random_operations::<DenseSlotMap<u32, TestIndex, 3>>(seed, None),
+            run_random_operations::<DenseSlotMap<u32, TestTag, 3>>(seed, None),
             dense
         );
         assert_eq!(
-            run_random_operations::<SparseSlotMap<u32, TestIndex, 0>>(seed, None),
+            run_random_operations::<SparseSlotMap<u32, TestTag, 0>>(seed, None),
             dense
         );
         assert_eq!(
-            run_random_operations::<SparseSlotMap<u32, TestIndex, 3>>(seed, None),
+            run_random_operations::<SparseSlotMap<u32, TestTag, 3>>(seed, None),
             dense
         );
     }

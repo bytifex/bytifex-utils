@@ -9,18 +9,18 @@ use std::{hint::black_box, time::Instant};
 
 use bytifex_utils::containers::{
     dense_slot_map::DenseSlotMap,
-    slot_map::{DefaultSlotMapIndex, SlotMap},
+    slot_map::{SlotMap, SlotMapIndex},
     sparse_slot_map::SparseSlotMap,
 };
 use harness::{Run, bench, header};
 
-type Index = DefaultSlotMapIndex;
-type Dense = DenseSlotMap<u64, Index>;
-type Sparse = SparseSlotMap<u64, Index>;
+type Index = SlotMapIndex<u64>;
+type Dense = DenseSlotMap<u64>;
+type Sparse = SparseSlotMap<u64>;
 
-trait Map: SlotMap<Value = u64, Index = Index> + 'static {}
+trait Map: SlotMap<Value = u64, Tag = u64> + 'static {}
 
-impl<M: SlotMap<Value = u64, Index = Index> + 'static> Map for M {}
+impl<M: SlotMap<Value = u64, Tag = u64> + 'static> Map for M {}
 
 const N: usize = 100_000;
 
