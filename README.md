@@ -15,22 +15,6 @@ It can contain
 - 0 sized closures
 - Sbo closures
 
-# SboBox
-
-Can it use the same pool as SboFnMut?
-
-# SboFnMut
-
-Is this name correct? Is't BucketFnMut or something similar. Would it worth implementing both SboFnMut and BucketFnMut?
-
-Is it possible to create a rust allocator for SboFnMut? My idea is have some static buckets that are choosed based on the size of the closure.
-
-Allocator, storing in a static SparseSlotMap.
-
-## Iteration
-
-Why doesn't monomorphization help in eliminating the two indirection?
-
 # Small buffer optimized Box
 
 Consider implementing a small buffer optimized Box type
