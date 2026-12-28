@@ -9,12 +9,6 @@ The synchronization helpers have these usage considerations:
 
 Can you suggest a method for deallocating a chunk? I would like to avoid a constantly growing memory.
 
-# DynVec storage
-
-It can contain
-- 0 sized closures
-- Sbo closures
-
 # Small buffer optimized Box
 
 Consider implementing a small buffer optimized Box type
