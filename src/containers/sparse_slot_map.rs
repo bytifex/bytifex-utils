@@ -500,7 +500,7 @@ impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> Iterator
     type Item = T;
 
     // Without the hint the function is not inlined, and each object is copied once more on
-    // its way out: twice the time for objects of 64 bytes and more.
+    // its way out, which costs more the larger the objects are.
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         loop {

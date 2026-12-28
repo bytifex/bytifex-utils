@@ -25,8 +25,8 @@ const OPERATIONS: usize = 100_000;
 trait List: Clone + 'static {
     fn new() -> Self;
 
-    /// Implementations are inlined, so that a run times the collect and not the copy of a
-    /// vector returned by a separate function.
+    /// Implementations must be `#[inline]`, so that a run times the collect and not the copy
+    /// of a vector returned by a separate function.
     fn collected(values: impl Iterator<Item = u64>) -> Self;
 
     fn push(&mut self, value: u64);

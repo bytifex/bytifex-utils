@@ -1,8 +1,7 @@
 const WORD_BITS: usize = u64::BITS as usize;
 
-// `SetBits`, `MaybeOccupiedSlots` and `maybe_occupied_in_word` are not generic, so their functions
-// would stay function calls in their generic callers, which are compiled in the crates that use
-// them. Hence the `#[inline]`s.
+// `#[inline]` in this file marks functions that are not generic: they are compiled in this crate,
+// and without the hint they can stay function calls in code that is compiled in other crates.
 
 /// Iterates over the set bits of `bits`, lowest first, and yields `first_index` plus the
 /// position of each.

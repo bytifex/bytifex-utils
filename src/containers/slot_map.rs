@@ -153,9 +153,8 @@ pub enum AnyType {}
 /// Refers to one object in a slot map, or to nothing once that object has been removed.
 ///
 /// `Tag` tells the indices of different maps apart at compile time: a map accepts only the
-/// indices with its own tag, which is the type of its objects unless another one is given.
-/// Any type can be a tag. It is never stored, and the index is `Copy`, `Send`, `Sync`,
-/// comparable and hashable whatever the tag is.
+/// indices with its own tag. Any type can be a tag. It is never stored, and the index is
+/// `Copy`, `Send`, `Sync`, comparable and hashable whatever the tag is.
 ///
 /// ```
 /// # use bytifex_utils::containers::{dense_slot_map::DenseSlotMap, slot_map::SlotMapIndex};
