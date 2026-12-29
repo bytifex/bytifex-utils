@@ -171,10 +171,12 @@ pub enum AnyType {}
 /// With the `serde` feature the index is saved as its slot and version, e.g. as
 /// `{"index":4,"version":7}` in JSON, and requires nothing of the tag. A loaded index is not
 /// checked against a map: it refers to the object that has this slot and version in the map
-/// it is used with.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+/// it is used with. Loading fails if the version is even, which that of an index never is.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SlotMapIndex<Tag: ?Sized = AnyType> {
     pub(crate) index: usize,
+    /// Odd, as the version of an occupied slot is. A map tells by the version alone that an
+    /// index does not refer to a free slot, whose version is even.
     pub(crate) version: isize,
     /// A function pointer type, so that the index does not depend on the auto traits or the
     /// size of the tag.
@@ -217,6 +219,29 @@ impl<Tag: ?Sized> SlotMapIndex<Tag> {
     /// ```
     pub fn cast<Other: ?Sized>(self) -> SlotMapIndex<Other> {
         SlotMapIndex::new(self.index, self.version)
+    }
+}
+
+/// A [`SlotMapIndex`] as it is saved.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(rename = "SlotMapIndex")]
+struct SavedSlotMapIndex {
+    index: usize,
+    version: isize,
+}
+
+#[cfg(feature = "serde")]
+impl<'de, Tag: ?Sized> serde::Deserialize<'de> for SlotMapIndex<Tag> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let SavedSlotMapIndex { index, version } = serde::Deserialize::deserialize(deserializer)?;
+        if version % 2 == 0 {
+            return Err(serde::de::Error::custom(format_args!(
+                "the version {version} of a slot map index is even"
+            )));
+        }
+
+        Ok(Self::new(index, version))
     }
 }
 
@@ -421,6 +446,17 @@ mod tests {
 
             assert_eq!(map.get(kept), Some(&"Grace"));
             assert_eq!(map.get(removed), None);
+        }
+
+        #[test]
+        fn index_with_an_even_version_is_not_loaded() {
+            // 2 is the version of a slot whose first object was removed
+            for version in [2, 0, -2] {
+                let json = format!(r#"{{"index":0,"version":{version}}}"#);
+                let error = serde_json::from_str::<SlotMapIndex<Opaque>>(&json).unwrap_err();
+
+                assert!(error.to_string().contains("is even"), "{error}");
+            }
         }
 
         #[test]
