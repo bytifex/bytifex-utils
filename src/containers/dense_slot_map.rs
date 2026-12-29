@@ -1,14 +1,14 @@
-use std::mem::DropGuard;
+use std::{mem::DropGuard, num::NonZeroU64};
 
 #[cfg(feature = "serde")]
 use crate::containers::slot_map_serde::{self, SlotMapData};
 use crate::containers::{
     free_slots::FreeSlots,
-    slot_map::{MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex},
+    slot_map::{FIRST_VERSION, MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex, version_after},
 };
 
 struct Slot {
-    version: isize,
+    version: NonZeroU64,
     /// Position of the object in `values`; meaningful only while the slot is live (odd version).
     dense_index: usize,
 }
@@ -105,14 +105,14 @@ impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> DenseSlotMap<T, Tag, FREE_CAC
         let (index, version) = match self.free_slots.take_lowest() {
             Some(index) => {
                 let slot = &mut self.slots[index];
-                slot.version += 1;
+                slot.version = version_after(slot.version, 1);
                 slot.dense_index = dense_index;
 
                 (index, slot.version)
             }
             None => {
                 let index = self.slots.len();
-                let version = 1;
+                let version = FIRST_VERSION;
                 self.slots.push(Slot {
                     version,
                     dense_index,
@@ -140,8 +140,8 @@ impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> DenseSlotMap<T, Tag, FREE_CAC
         // The lowest free slot, or else a fresh one, which is `slots.len()` and is not added
         // before `f` has returned.
         let (index, version) = match self.free_slots.lowest() {
-            Some(index) => (index, self.slots[index].version + 1),
-            None => (self.slots.len(), 1),
+            Some(index) => (index, version_after(self.slots[index].version, 1)),
+            None => (self.slots.len(), FIRST_VERSION),
         };
         let map_index = SlotMapIndex::new(index, version);
 
@@ -180,9 +180,9 @@ impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> DenseSlotMap<T, Tag, FREE_CAC
     /// added as a free one.
     fn burn_reserved_slot(&mut self, index: usize) {
         let Some(slot) = self.slots.get_mut(index) else {
-            // the skipped version is 1
+            // the skipped version is the first one
             self.slots.push(Slot {
-                version: 2,
+                version: version_after(FIRST_VERSION, 1),
                 dense_index: 0,
             });
             self.free_slots.add_slot();
@@ -191,8 +191,8 @@ impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> DenseSlotMap<T, Tag, FREE_CAC
         };
         // a free slot's version is even and at most MAX_REUSABLE_RELEASED_VERSION, so adding 2
         // keeps it even (free) and cannot overflow
-        slot.version += 2;
-        if slot.version > MAX_REUSABLE_RELEASED_VERSION {
+        slot.version = version_after(slot.version, 2);
+        if slot.version.get() > MAX_REUSABLE_RELEASED_VERSION {
             let retired = self.free_slots.take_lowest();
             debug_assert_eq!(retired, Some(index));
         }
@@ -207,19 +207,19 @@ impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> DenseSlotMap<T, Tag, FREE_CAC
     /// Like [`remove`](Self::remove), but also returns the position the object had in
     /// iteration order, which the last object now occupies (unless the removed one was last).
     pub fn remove_with_position(&mut self, index: SlotMapIndex<Tag>) -> Option<(usize, T)> {
-        let slot = self.slots.get(index.index)?;
+        let slot = self.slots.get(index.slot())?;
         if slot.version != index.version {
             return None;
         }
 
         let position = slot.dense_index;
-        Some((position, self.remove_at(index.index, position)))
+        Some((position, self.remove_at(index.slot(), position)))
     }
 
     /// Returns the position of the object `index` points to in iteration order, or `None` if
     /// `index` does not point to a live object. Positions change when objects are removed.
     pub fn position_of(&self, index: SlotMapIndex<Tag>) -> Option<usize> {
-        let slot = self.slots.get(index.index)?;
+        let slot = self.slots.get(index.slot())?;
         (slot.version == index.version).then_some(slot.dense_index)
     }
 
@@ -251,14 +251,14 @@ impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> DenseSlotMap<T, Tag, FREE_CAC
         let slot = &mut self.slots[index];
         // a live slot's version is odd and at most MAX_REUSABLE_RELEASED_VERSION + 1, so this
         // cannot overflow
-        slot.version += 1;
-        if slot.version <= MAX_REUSABLE_RELEASED_VERSION {
+        slot.version = version_after(slot.version, 1);
+        if slot.version.get() <= MAX_REUSABLE_RELEASED_VERSION {
             self.free_slots.insert(index);
         }
     }
 
     pub fn get(&self, index: SlotMapIndex<Tag>) -> Option<&T> {
-        let slot = self.slots.get(index.index)?;
+        let slot = self.slots.get(index.slot())?;
         if slot.version == index.version {
             Some(&self.values[slot.dense_index])
         } else {
@@ -267,7 +267,7 @@ impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> DenseSlotMap<T, Tag, FREE_CAC
     }
 
     pub fn get_mut(&mut self, index: SlotMapIndex<Tag>) -> Option<&mut T> {
-        let slot = self.slots.get(index.index)?;
+        let slot = self.slots.get(index.slot())?;
         if slot.version == index.version {
             Some(&mut self.values[slot.dense_index])
         } else {
@@ -480,11 +480,11 @@ mod tests {
             .infallible()
             .0;
 
-        assert_eq!(index0, SlotMapIndex::new(0, 1));
-        assert_eq!(index1, SlotMapIndex::new(1, 1));
-        assert_eq!(index2, SlotMapIndex::new(2, 1));
-        assert_eq!(index3, SlotMapIndex::new(3, 1));
-        assert_eq!(index4, SlotMapIndex::new(4, 1));
+        assert_eq!(index0, SlotMapIndex::from_raw(0, 1));
+        assert_eq!(index1, SlotMapIndex::from_raw(1, 1));
+        assert_eq!(index2, SlotMapIndex::from_raw(2, 1));
+        assert_eq!(index3, SlotMapIndex::from_raw(3, 1));
+        assert_eq!(index4, SlotMapIndex::from_raw(4, 1));
 
         assert_eq!(map.get(index0).cloned(), Some("item0".to_string()));
         assert_eq!(map.get(index1).cloned(), Some("item1".to_string()));
@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(map.remove(index4), Some("item4".to_string()));
 
         let index5 = map.insert("item5".to_string());
-        assert_eq!(index5, SlotMapIndex::new(1, 3));
+        assert_eq!(index5, SlotMapIndex::from_raw(1, 3));
         assert_eq!(map.get(index5).cloned(), Some("item5".to_string()));
     }
 
@@ -595,7 +595,7 @@ mod tests {
             .infallible()
             .0;
         // the free slot is still reused, but with a version the callback never saw
-        assert_eq!(index, SlotMapIndex::new(0, 5));
+        assert_eq!(index, SlotMapIndex::from_raw(0, 5));
         assert_eq!(map.get(leaked), None);
         assert_eq!(map.remove(leaked), None);
         assert_eq!(map.len(), 1);
@@ -626,20 +626,20 @@ mod tests {
         let _index0 = map.insert("item0".to_string());
 
         // fast-forward slot 0 to the last version that may still be reused
-        map.slots[0].version = MAX_REUSABLE_RELEASED_VERSION - 1;
-        let index = SlotMapIndex::new(0, MAX_REUSABLE_RELEASED_VERSION - 1);
+        map.slots[0].version = NonZeroU64::new(MAX_REUSABLE_RELEASED_VERSION - 1).unwrap();
+        let index = SlotMapIndex::from_raw(0, MAX_REUSABLE_RELEASED_VERSION - 1);
         assert_eq!(map.remove(index), Some("item0".to_string()));
 
         let index = map.insert("reused".to_string());
         assert_eq!(
             index,
-            SlotMapIndex::new(0, MAX_REUSABLE_RELEASED_VERSION + 1)
+            SlotMapIndex::from_raw(0, MAX_REUSABLE_RELEASED_VERSION + 1)
         );
 
         // the next reuse would come too close to overflow: the slot is retired
         assert_eq!(map.remove(index), Some("reused".to_string()));
         let index = map.insert("fresh".to_string());
-        assert_eq!(index, SlotMapIndex::new(1, 1));
+        assert_eq!(index, SlotMapIndex::from_raw(1, 1));
         assert_eq!(map.len(), 1);
     }
 
@@ -649,16 +649,16 @@ mod tests {
         let _index0 = map.insert("item0".to_string());
 
         // slot 0 is free with the highest reusable version
-        map.slots[0].version = MAX_REUSABLE_RELEASED_VERSION - 1;
-        let index = SlotMapIndex::new(0, MAX_REUSABLE_RELEASED_VERSION - 1);
+        map.slots[0].version = NonZeroU64::new(MAX_REUSABLE_RELEASED_VERSION - 1).unwrap();
+        let index = SlotMapIndex::from_raw(0, MAX_REUSABLE_RELEASED_VERSION - 1);
         assert_eq!(map.remove(index), Some("item0".to_string()));
 
         // burning a version pushes the slot past the limit, so it must be retired
         let leaked = leak_handle_and_fail(&mut map);
-        assert_eq!(leaked.index, 0);
+        assert_eq!(leaked.slot(), 0);
 
         let index = map.insert("fresh".to_string());
-        assert_eq!(index, SlotMapIndex::new(1, 1));
+        assert_eq!(index, SlotMapIndex::from_raw(1, 1));
         assert_eq!(map.get(leaked), None);
     }
 
@@ -906,7 +906,7 @@ mod tests {
 
         // reuses slot 0 with a new version
         let index3 = map.insert("item3".to_string());
-        assert_eq!(index3.index, index0.index);
+        assert_eq!(index3.slot(), index0.slot());
         assert_ne!(index3, index0);
 
         let pairs: Vec<_> = map.iter_with_index().collect();
@@ -973,7 +973,7 @@ mod tests {
         assert_eq!(map.len(), 1);
 
         let index2 = map.insert("item2".to_string());
-        assert_eq!(index2.index, index0.index);
+        assert_eq!(index2.slot(), index0.slot());
         assert_eq!(map.get(index0), None);
         assert_eq!(map.get(index2).cloned(), Some("item2".to_string()));
     }
@@ -1031,7 +1031,7 @@ mod tests {
         assert_eq!(map.len(), 1);
         assert_eq!(map.get(index).cloned(), Some("new item".to_string()));
         // the slot is reused with a new version
-        assert_eq!(index, SlotMapIndex::new(0, 3));
+        assert_eq!(index, SlotMapIndex::from_raw(0, 3));
     }
 
     #[test]
@@ -1044,7 +1044,7 @@ mod tests {
 
         let new0 = map.insert("new0".to_string());
         let new1 = map.insert("new1".to_string());
-        assert_eq!((new0.index, new1.index), (index0.index, index1.index));
+        assert_eq!((new0.slot(), new1.slot()), (index0.slot(), index1.slot()));
 
         assert_eq!(map.get(index0), None);
         assert_eq!(map.get(index1), None);
@@ -1125,12 +1125,12 @@ mod tests {
         let _index0 = map.insert("item0".to_string());
 
         // slot 0 is live with the highest version that may still be freed for reuse
-        map.slots[0].version = MAX_REUSABLE_RELEASED_VERSION + 1;
+        map.slots[0].version = NonZeroU64::new(MAX_REUSABLE_RELEASED_VERSION + 1).unwrap();
         drop(map.drain());
 
         // freeing it would come too close to overflow: the slot is retired
         let index = map.insert("fresh".to_string());
-        assert_eq!(index, SlotMapIndex::new(1, 1));
+        assert_eq!(index, SlotMapIndex::from_raw(1, 1));
     }
 
     #[cfg(feature = "serde")]
@@ -1235,7 +1235,10 @@ mod tests {
 
             assert!(loaded.is_empty());
             assert_eq!(loaded.iter().next(), None);
-            assert_eq!(loaded.insert("first".to_string()), SlotMapIndex::new(0, 1));
+            assert_eq!(
+                loaded.insert("first".to_string()),
+                SlotMapIndex::from_raw(0, 1)
+            );
         }
 
         #[test]
@@ -1246,9 +1249,9 @@ mod tests {
 
             let mut loaded: Map<String> = reloaded(&map);
 
-            assert_eq!(loaded.insert("a".to_string()), SlotMapIndex::new(0, 3));
-            assert_eq!(loaded.insert("b".to_string()), SlotMapIndex::new(2, 3));
-            assert_eq!(loaded.insert("c".to_string()), SlotMapIndex::new(4, 1));
+            assert_eq!(loaded.insert("a".to_string()), SlotMapIndex::from_raw(0, 3));
+            assert_eq!(loaded.insert("b".to_string()), SlotMapIndex::from_raw(2, 3));
+            assert_eq!(loaded.insert("c".to_string()), SlotMapIndex::from_raw(4, 1));
             // the indices of the removed objects stay stale
             assert_eq!(loaded.get(indices[0]), None);
             assert_eq!(loaded.get(indices[2]), None);
@@ -1276,8 +1279,8 @@ mod tests {
             let (mut map, indices) = items(2);
 
             // freeing slot 0 with this version retires it
-            map.slots[0].version = MAX_REUSABLE_RELEASED_VERSION + 1;
-            let retired = SlotMapIndex::new(0, MAX_REUSABLE_RELEASED_VERSION + 1);
+            map.slots[0].version = NonZeroU64::new(MAX_REUSABLE_RELEASED_VERSION + 1).unwrap();
+            let retired = SlotMapIndex::from_raw(0, MAX_REUSABLE_RELEASED_VERSION + 1);
             assert_eq!(map.remove(retired), Some("item0".to_string()));
 
             let mut loaded: Map<String> = reloaded(&map);
@@ -1285,7 +1288,10 @@ mod tests {
             assert_eq!(loaded.get(retired), None);
             assert_eq!(values(&loaded), vec!["item1"]);
             assert_eq!(loaded.get(indices[1]).map(String::as_str), Some("item1"));
-            assert_eq!(loaded.insert("fresh".to_string()), SlotMapIndex::new(2, 1));
+            assert_eq!(
+                loaded.insert("fresh".to_string()),
+                SlotMapIndex::from_raw(2, 1)
+            );
         }
 
         #[test]
@@ -1298,7 +1304,7 @@ mod tests {
             let loaded: Map<String> = serde_json::from_str(json).unwrap();
             assert_eq!(values(&loaded), vec!["a", "c"]);
             assert_eq!(
-                loaded.get(SlotMapIndex::new(2, 5)).map(String::as_str),
+                loaded.get(SlotMapIndex::from_raw(2, 5)).map(String::as_str),
                 Some("c")
             );
         }

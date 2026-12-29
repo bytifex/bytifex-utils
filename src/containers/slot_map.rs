@@ -3,6 +3,7 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
+    num::NonZeroU64,
 };
 
 /// A map that stores each object in a slot and returns an index that refers to that object
@@ -166,6 +167,8 @@ pub enum AnyType {}
 /// assert_eq!(transforms.get(index).map(|transform| transform.0), Some(1.5));
 /// ```
 ///
+/// The index takes 16 bytes on every target, and an `Option` of it takes no more.
+///
 /// # Serialization
 ///
 /// With the `serde` feature the index is saved as its slot and version, e.g. as
@@ -174,10 +177,11 @@ pub enum AnyType {}
 /// it is used with. Loading fails if the version is even, which that of an index never is.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SlotMapIndex<Tag: ?Sized = AnyType> {
-    pub(crate) index: usize,
+    /// The number of the slot.
+    index: u64,
     /// Odd, as the version of an occupied slot is. A map tells by the version alone that an
     /// index does not refer to a free slot, whose version is even.
-    pub(crate) version: isize,
+    pub(crate) version: NonZeroU64,
     /// A function pointer type, so that the index does not depend on the auto traits or the
     /// size of the tag.
     // Skipped: the tag is not saved, and a skipped field makes serde require nothing of it.
@@ -186,17 +190,31 @@ pub struct SlotMapIndex<Tag: ?Sized = AnyType> {
 }
 
 impl<Tag: ?Sized> SlotMapIndex<Tag> {
-    pub(crate) fn new(index: usize, version: isize) -> Self {
+    pub(crate) fn new(slot: usize, version: NonZeroU64) -> Self {
         Self {
-            index,
+            // lossless: `usize` has at most 64 bits on the supported targets
+            index: slot as u64,
             version,
             _tag: PhantomData,
         }
     }
 
+    /// An index with the given slot and version, which must not be zero.
+    #[cfg(test)]
+    pub(crate) fn from_raw(slot: usize, version: u64) -> Self {
+        Self::new(slot, NonZeroU64::new(version).unwrap())
+    }
+
+    /// Returns the number of the slot, or `usize::MAX` if it does not fit into `usize`. No
+    /// map has a slot with that number.
+    pub(crate) fn slot(&self) -> usize {
+        usize::try_from(self.index).unwrap_or(usize::MAX)
+    }
+
     /// An index that never refers to an object.
     pub fn invalid() -> Self {
-        Self::new(0, -1)
+        // no slot gets this version, see `MAX_REUSABLE_RELEASED_VERSION`
+        Self::new(0, NonZeroU64::MAX)
     }
 
     /// Replaces the index with an [invalid](Self::invalid) one and returns what it was.
@@ -218,7 +236,11 @@ impl<Tag: ?Sized> SlotMapIndex<Tag> {
     /// assert_eq!(ages.get(index.cast()), Some(&36));
     /// ```
     pub fn cast<Other: ?Sized>(self) -> SlotMapIndex<Other> {
-        SlotMapIndex::new(self.index, self.version)
+        SlotMapIndex {
+            index: self.index,
+            version: self.version,
+            _tag: PhantomData,
+        }
     }
 }
 
@@ -227,21 +249,25 @@ impl<Tag: ?Sized> SlotMapIndex<Tag> {
 #[derive(serde::Deserialize)]
 #[serde(rename = "SlotMapIndex")]
 struct SavedSlotMapIndex {
-    index: usize,
-    version: isize,
+    index: u64,
+    version: NonZeroU64,
 }
 
 #[cfg(feature = "serde")]
 impl<'de, Tag: ?Sized> serde::Deserialize<'de> for SlotMapIndex<Tag> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let SavedSlotMapIndex { index, version } = serde::Deserialize::deserialize(deserializer)?;
-        if version % 2 == 0 {
+        if version.get() % 2 == 0 {
             return Err(serde::de::Error::custom(format_args!(
                 "the version {version} of a slot map index is even"
             )));
         }
 
-        Ok(Self::new(index, version))
+        Ok(Self {
+            index,
+            version,
+            _tag: PhantomData,
+        })
     }
 }
 
@@ -297,7 +323,25 @@ impl<Tag: ?Sized> fmt::Debug for SlotMapIndex<Tag> {
 /// `version + 1` and releasing it again gives `version + 2`, which must not overflow: a wrapped
 /// version would eventually repeat an old one, letting a stale handle match a recycled slot
 /// (ABA). Slots past this limit are retired, i.e. never reused.
-pub(crate) const MAX_REUSABLE_RELEASED_VERSION: isize = isize::MAX - 3;
+pub(crate) const MAX_REUSABLE_RELEASED_VERSION: u64 = u64::MAX - 3;
+
+/// The version of a slot that holds its first object.
+pub(crate) const FIRST_VERSION: NonZeroU64 = NonZeroU64::MIN;
+
+/// Returns the version that is `steps` after `version`.
+///
+/// That version must fit into 64 bits, which it does for a slot that is retired past
+/// [`MAX_REUSABLE_RELEASED_VERSION`].
+// Not generic, so without the hint it can stay a function call in code that is compiled in
+// other crates.
+#[inline]
+pub(crate) fn version_after(version: NonZeroU64, steps: u64) -> NonZeroU64 {
+    debug_assert!(version.get() <= u64::MAX - steps);
+
+    // Saturating and not checked: the branch to a panic made loops that free one slot after
+    // another measurably slower.
+    version.saturating_add(steps)
+}
 
 #[cfg(test)]
 mod tests {
@@ -356,6 +400,14 @@ mod tests {
     }
 
     #[test]
+    fn index_and_an_option_of_it_take_16_bytes() {
+        assert_eq!(size_of::<SlotMapIndex<Opaque>>(), 16);
+        assert_eq!(size_of::<Option<SlotMapIndex<Opaque>>>(), 16);
+        // the tag adds nothing, whatever its size is
+        assert_eq!(size_of::<SlotMapIndex<[u64; 8]>>(), 16);
+    }
+
+    #[test]
     fn maps_require_no_trait_of_their_tag() {
         fn assert_send_and_sync<T: Send + Sync>() {}
 
@@ -365,7 +417,7 @@ mod tests {
 
     #[test]
     fn indices_compare_by_slot_and_then_by_version() {
-        let index = SlotMapIndex::<Opaque>::new;
+        let index = SlotMapIndex::<Opaque>::from_raw;
 
         assert_eq!(index(1, 3), index(1, 3));
         assert_ne!(index(1, 3), index(1, 5));
@@ -380,7 +432,7 @@ mod tests {
     #[test]
     fn debug_shows_the_slot_and_the_version() {
         assert_eq!(
-            format!("{:?}", SlotMapIndex::<Opaque>::new(4, 7)),
+            format!("{:?}", SlotMapIndex::<Opaque>::from_raw(4, 7)),
             "SlotMapIndex { index: 4, version: 7 }"
         );
     }
@@ -418,11 +470,11 @@ mod tests {
 
         #[test]
         fn index_is_saved_as_its_slot_and_version() {
-            let json = serde_json::to_string(&SlotMapIndex::<Opaque>::new(4, 7)).unwrap();
+            let json = serde_json::to_string(&SlotMapIndex::<Opaque>::from_raw(4, 7)).unwrap();
             assert_eq!(json, r#"{"index":4,"version":7}"#);
 
             let loaded: SlotMapIndex<Opaque> = serde_json::from_str(&json).unwrap();
-            assert_eq!(loaded, SlotMapIndex::new(4, 7));
+            assert_eq!(loaded, SlotMapIndex::from_raw(4, 7));
         }
 
         #[test]
@@ -451,11 +503,17 @@ mod tests {
         #[test]
         fn index_with_an_even_version_is_not_loaded() {
             // 2 is the version of a slot whose first object was removed
-            for version in [2, 0, -2] {
+            for version in [2, 4, u64::MAX - 1] {
                 let json = format!(r#"{{"index":0,"version":{version}}}"#);
                 let error = serde_json::from_str::<SlotMapIndex<Opaque>>(&json).unwrap_err();
 
                 assert!(error.to_string().contains("is even"), "{error}");
+            }
+
+            // not a version at all
+            for version in [0, -1] {
+                let json = format!(r#"{{"index":0,"version":{version}}}"#);
+                assert!(serde_json::from_str::<SlotMapIndex<Opaque>>(&json).is_err());
             }
         }
 
