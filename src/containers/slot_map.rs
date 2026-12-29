@@ -165,11 +165,21 @@ pub enum AnyType {}
 ///
 /// assert_eq!(transforms.get(index).map(|transform| transform.0), Some(1.5));
 /// ```
+///
+/// # Serialization
+///
+/// With the `serde` feature the index is saved as its slot and version, e.g. as
+/// `{"index":4,"version":7}` in JSON, and requires nothing of the tag. A loaded index is not
+/// checked against a map: it refers to the object that has this slot and version in the map
+/// it is used with.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SlotMapIndex<Tag: ?Sized = AnyType> {
     pub(crate) index: usize,
     pub(crate) version: isize,
     /// A function pointer type, so that the index does not depend on the auto traits or the
     /// size of the tag.
+    // Skipped: the tag is not saved, and a skipped field makes serde require nothing of it.
+    #[cfg_attr(feature = "serde", serde(skip))]
     _tag: PhantomData<fn() -> Tag>,
 }
 
@@ -375,5 +385,52 @@ mod tests {
         assert_eq!(index, SlotMapIndex::invalid());
         assert_eq!(map.get(index), None);
         assert_eq!(map.get(original), Some(&7));
+    }
+
+    #[cfg(feature = "serde")]
+    mod serialization {
+        use super::*;
+
+        #[test]
+        fn index_is_saved_as_its_slot_and_version() {
+            let json = serde_json::to_string(&SlotMapIndex::<Opaque>::new(4, 7)).unwrap();
+            assert_eq!(json, r#"{"index":4,"version":7}"#);
+
+            let loaded: SlotMapIndex<Opaque> = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded, SlotMapIndex::new(4, 7));
+        }
+
+        #[test]
+        fn invalid_index_stays_invalid() {
+            let json = serde_json::to_string(&SlotMapIndex::<Opaque>::invalid()).unwrap();
+            let loaded: SlotMapIndex<Opaque> = serde_json::from_str(&json).unwrap();
+
+            assert_eq!(loaded, SlotMapIndex::invalid());
+        }
+
+        #[test]
+        fn loaded_index_refers_to_the_same_object() {
+            let mut map = DenseSlotMap::<&str>::new();
+            map.insert("Ada");
+            let removed = map.insert("Alan");
+            let kept = map.insert("Grace");
+            map.remove(removed);
+
+            let json = serde_json::to_string(&[kept, removed]).unwrap();
+            let [kept, removed]: [SlotMapIndex<&str>; 2] = serde_json::from_str(&json).unwrap();
+
+            assert_eq!(map.get(kept), Some(&"Grace"));
+            assert_eq!(map.get(removed), None);
+        }
+
+        #[test]
+        fn serialization_requires_no_trait_of_the_tag() {
+            fn assert_traits<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+
+            assert_traits::<SlotMapIndex<Opaque>>();
+            // unsized
+            assert_traits::<SlotMapIndex<str>>();
+            assert_traits::<SlotMapIndex<dyn Fn()>>();
+        }
     }
 }

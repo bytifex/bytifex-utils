@@ -8,12 +8,17 @@ rust-version = "1.100"
 
 [dependencies]
 or-die = "2.0.1"
+serde = { version = "1.0.230", optional = true, features = ["derive"] }
+
+[features]
+serde = ["dep:serde"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 parking_lot = "0.13.0"
 
 [dev-dependencies]
 fastrand = "2.5.0"
+serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["time", "macros", "rt"] }
 
 [[bench]]
