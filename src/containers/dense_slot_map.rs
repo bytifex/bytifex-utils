@@ -1,5 +1,7 @@
 use std::mem::DropGuard;
 
+#[cfg(feature = "serde")]
+use crate::containers::slot_map_serde::{self, SlotMapData};
 use crate::containers::{
     free_slots::FreeSlots,
     slot_map::{MAX_REUSABLE_RELEASED_VERSION, SlotMapIndex},
@@ -45,6 +47,18 @@ struct Slot {
 /// again and again, uses the cache only. A larger cache also serves longer runs of removals
 /// that are followed by as many insertions, and takes `FREE_CACHE_SIZE` more machine words in
 /// the map; `0` turns the cache off. The size does not change the indices the map returns.
+///
+/// # Serialization
+///
+/// With the `serde` feature the map is saved as the version of every slot and the occupied
+/// slots with their objects in iteration order, e.g. as
+/// `{"versions":[2,1,1],"objects":[[2,"c"],[1,"b"]]}` in JSON. The size of the free slot cache
+/// is not saved, so the map can be loaded with another.
+///
+/// A loaded map continues where the saved one was: every index refers to the same object as
+/// before, or to nothing as before, the iteration order is the same, and the same operations
+/// return the same indices. Loading fails if no map can be in the saved state, e.g. if a slot
+/// has two objects. The objects may be listed in any order, which becomes the iteration order.
 pub struct DenseSlotMap<T, Tag: ?Sized = T, const FREE_CACHE_SIZE: usize = 16> {
     values: Vec<T>,
     /// `dense_to_slot[i]` is the slot of `values[i]`.
@@ -340,6 +354,59 @@ impl<T, Tag: ?Sized, const FREE_CACHE_SIZE: usize> DenseSlotMap<T, Tag, FREE_CAC
 }
 
 crate::containers::slot_map::impl_slot_map!(DenseSlotMap);
+
+#[cfg(feature = "serde")]
+impl<T, Tag, const FREE_CACHE_SIZE: usize> serde::Serialize
+    for DenseSlotMap<T, Tag, FREE_CACHE_SIZE>
+where
+    T: serde::Serialize,
+    Tag: ?Sized,
+{
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        slot_map_serde::serialize(
+            serializer,
+            || self.slots.iter().map(|slot| slot.version),
+            || self.dense_to_slot.iter().copied().zip(&self.values),
+        )
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, T, Tag, const FREE_CACHE_SIZE: usize> serde::Deserialize<'de>
+    for DenseSlotMap<T, Tag, FREE_CACHE_SIZE>
+where
+    T: serde::Deserialize<'de>,
+    Tag: ?Sized,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let data = <SlotMapData<T> as serde::Deserialize>::deserialize(deserializer)?;
+        let free_slots = data.free_slots();
+        let (versions, objects) = data.into_parts();
+
+        let mut slots: Vec<Slot> = versions
+            .into_iter()
+            .map(|version| Slot {
+                version,
+                dense_index: 0,
+            })
+            .collect();
+        let mut values = Vec::with_capacity(objects.len());
+        let mut dense_to_slot = Vec::with_capacity(objects.len());
+        for (dense_index, (index, value)) in objects.into_iter().enumerate() {
+            slots[index].dense_index = dense_index;
+            values.push(value);
+            dense_to_slot.push(index);
+        }
+
+        Ok(DenseSlotMap {
+            values,
+            dense_to_slot,
+            slots,
+            free_slots,
+            _marker: Default::default(),
+        })
+    }
+}
 
 pub struct DenseSlotMapIter<'a, T> {
     inner_iterator: std::slice::Iter<'a, T>,
@@ -1064,5 +1131,215 @@ mod tests {
         // freeing it would come too close to overflow: the slot is retired
         let index = map.insert("fresh".to_string());
         assert_eq!(index, SlotMapIndex::new(1, 1));
+    }
+
+    #[cfg(feature = "serde")]
+    mod serialization {
+        use super::*;
+
+        type Map<T> = DenseSlotMap<T, AnyType>;
+
+        /// A map with the objects "item0", "item1", ... and their indices.
+        fn items(count: usize) -> (Map<String>, Vec<SlotMapIndex>) {
+            let mut map = Map::new();
+            let indices = (0..count)
+                .map(|item| map.insert(format!("item{item}")))
+                .collect();
+
+            (map, indices)
+        }
+
+        fn values(map: &Map<String>) -> Vec<&str> {
+            map.iter().map(String::as_str).collect()
+        }
+
+        /// Saves the map and loads it with the free slot cache size `CACHE_SIZE`.
+        fn reloaded<T, const CACHE_SIZE: usize>(
+            map: &Map<T>,
+        ) -> DenseSlotMap<T, AnyType, CACHE_SIZE>
+        where
+            T: serde::Serialize + serde::de::DeserializeOwned,
+        {
+            serde_json::from_str(&serde_json::to_string(map).unwrap()).unwrap()
+        }
+
+        /// Applies the random insertions, failed insertions, removals and `retain` calls
+        /// chosen by `seed`. `issued` are the indices the map has handed out, to which the
+        /// new ones are added.
+        fn apply_random_operations<const CACHE_SIZE: usize>(
+            map: &mut DenseSlotMap<u32, AnyType, CACHE_SIZE>,
+            issued: &mut Vec<SlotMapIndex>,
+            seed: u64,
+        ) {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            for step in 0..3_000 {
+                match rng.u16(0..1000) {
+                    0..450 => issued.push(map.insert(step)),
+                    450..500 => {
+                        let mut leaked = SlotMapIndex::invalid();
+                        let result = map.insert_with_index(|index| {
+                            leaked = *index;
+                            Err::<u32, ()>(())
+                        });
+                        assert!(result.is_err());
+                        issued.push(leaked);
+                    }
+                    500..502 => map.retain(|value| !value.is_multiple_of(7)),
+                    _ if !issued.is_empty() => {
+                        // may be live, stale or never have referred to an object
+                        map.remove(issued[rng.usize(..issued.len())]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        #[test]
+        fn map_is_saved_as_its_versions_and_its_objects_in_iteration_order() {
+            let (mut map, indices) = items(3);
+            // moves the last object to the front
+            map.remove(indices[0]);
+
+            assert_eq!(
+                serde_json::to_string(&map).unwrap(),
+                r#"{"versions":[2,1,1],"objects":[[2,"item2"],[1,"item1"]]}"#
+            );
+            assert_eq!(
+                serde_json::to_string(&Map::<String>::new()).unwrap(),
+                r#"{"versions":[],"objects":[]}"#
+            );
+        }
+
+        #[test]
+        fn loaded_map_has_the_same_objects_under_the_same_indices_in_the_same_order() {
+            let (mut map, indices) = items(5);
+            map.remove(indices[1]);
+            map.remove(indices[0]);
+
+            let loaded: Map<String> = reloaded(&map);
+
+            assert_eq!(values(&loaded), vec!["item3", "item4", "item2"]);
+            assert!(loaded.iter_with_index().eq(map.iter_with_index()));
+            assert_eq!(loaded.get(indices[0]), None);
+            assert_eq!(loaded.get(indices[1]), None);
+            assert_eq!(loaded.get(indices[2]).map(String::as_str), Some("item2"));
+            for (position, &index) in [indices[3], indices[4], indices[2]].iter().enumerate() {
+                assert_eq!(loaded.position_of(index), Some(position));
+                assert_eq!(loaded.index_at(position), Some(index));
+            }
+        }
+
+        #[test]
+        fn loaded_empty_map_is_empty() {
+            let mut loaded: Map<String> = reloaded(&Map::new());
+
+            assert!(loaded.is_empty());
+            assert_eq!(loaded.iter().next(), None);
+            assert_eq!(loaded.insert("first".to_string()), SlotMapIndex::new(0, 1));
+        }
+
+        #[test]
+        fn loaded_map_reuses_the_lowest_free_slot_with_its_next_version() {
+            let (mut map, indices) = items(4);
+            map.remove(indices[2]);
+            map.remove(indices[0]);
+
+            let mut loaded: Map<String> = reloaded(&map);
+
+            assert_eq!(loaded.insert("a".to_string()), SlotMapIndex::new(0, 3));
+            assert_eq!(loaded.insert("b".to_string()), SlotMapIndex::new(2, 3));
+            assert_eq!(loaded.insert("c".to_string()), SlotMapIndex::new(4, 1));
+            // the indices of the removed objects stay stale
+            assert_eq!(loaded.get(indices[0]), None);
+            assert_eq!(loaded.get(indices[2]), None);
+        }
+
+        #[test]
+        fn removing_from_a_loaded_map_moves_its_last_object_into_the_gap() {
+            let (mut map, indices) = items(4);
+            map.remove(indices[1]);
+
+            let mut loaded: Map<String> = reloaded(&map);
+            assert_eq!(values(&loaded), vec!["item0", "item3", "item2"]);
+
+            assert_eq!(
+                loaded.remove_with_position(indices[0]),
+                Some((0, "item0".to_string()))
+            );
+            assert_eq!(values(&loaded), vec!["item2", "item3"]);
+            assert_eq!(loaded.get(indices[2]).map(String::as_str), Some("item2"));
+            assert_eq!(loaded.position_of(indices[2]), Some(0));
+        }
+
+        #[test]
+        fn loaded_map_keeps_retired_slots_retired() {
+            let (mut map, indices) = items(2);
+
+            // freeing slot 0 with this version retires it
+            map.slots[0].version = MAX_REUSABLE_RELEASED_VERSION + 1;
+            let retired = SlotMapIndex::new(0, MAX_REUSABLE_RELEASED_VERSION + 1);
+            assert_eq!(map.remove(retired), Some("item0".to_string()));
+
+            let mut loaded: Map<String> = reloaded(&map);
+
+            assert_eq!(loaded.get(retired), None);
+            assert_eq!(values(&loaded), vec!["item1"]);
+            assert_eq!(loaded.get(indices[1]).map(String::as_str), Some("item1"));
+            assert_eq!(loaded.insert("fresh".to_string()), SlotMapIndex::new(2, 1));
+        }
+
+        #[test]
+        fn objects_are_loaded_in_the_order_they_are_listed_in() {
+            let json = r#"{"versions":[1,2,5],"objects":[[2,"c"],[0,"a"]]}"#;
+            let loaded: Map<String> = serde_json::from_str(json).unwrap();
+            assert_eq!(values(&loaded), vec!["c", "a"]);
+
+            let json = r#"{"versions":[1,2,5],"objects":[[0,"a"],[2,"c"]]}"#;
+            let loaded: Map<String> = serde_json::from_str(json).unwrap();
+            assert_eq!(values(&loaded), vec!["a", "c"]);
+            assert_eq!(
+                loaded.get(SlotMapIndex::new(2, 5)).map(String::as_str),
+                Some("c")
+            );
+        }
+
+        #[test]
+        fn inconsistent_data_is_rejected() {
+            let json = r#"{"versions":[1],"objects":[[0,"a"],[0,"b"]]}"#;
+            let error = serde_json::from_str::<Map<String>>(json).err().unwrap();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("slot 0 has more than one object")
+            );
+        }
+
+        /// The loaded map has another free slot cache size, which does not change what it does.
+        #[test]
+        fn loaded_map_continues_like_the_saved_one() {
+            let mut map = Map::<u32>::new();
+            let mut issued = Vec::new();
+            apply_random_operations(&mut map, &mut issued, 0x5a7e);
+            // frees slots in several 64-bit words of the bitmap
+            map.retain(|value| !value.is_multiple_of(3));
+            assert!(map.slots.len() - map.len() > 128);
+
+            let mut loaded: DenseSlotMap<u32, AnyType, 3> = reloaded(&map);
+            let mut issued_by_loaded = issued.clone();
+
+            assert_eq!(loaded.len(), map.len());
+            assert!(loaded.iter_with_index().eq(map.iter_with_index()));
+            for &index in &issued {
+                assert_eq!(loaded.get(index), map.get(index));
+                assert_eq!(loaded.position_of(index), map.position_of(index));
+            }
+
+            apply_random_operations(&mut map, &mut issued, 0x10ad);
+            apply_random_operations(&mut loaded, &mut issued_by_loaded, 0x10ad);
+
+            assert_eq!(issued_by_loaded, issued);
+            assert!(loaded.iter_with_index().eq(map.iter_with_index()));
+        }
     }
 }

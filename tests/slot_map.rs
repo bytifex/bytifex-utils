@@ -175,3 +175,70 @@ fn dense_and_sparse_maps_behave_alike_and_return_the_same_indices() {
         );
     }
 }
+
+/// Returns a map with free slots in several 64-bit words of the bitmap, and every index it
+/// handed out.
+#[cfg(feature = "serde")]
+fn map_with_free_slots<M>() -> (M, Vec<SlotMapIndex<M::Tag>>)
+where
+    M: SlotMap<Value = u32>,
+{
+    let mut map = M::default();
+    let mut issued: Vec<_> = (0..300).map(|value| map.insert(value)).collect();
+    for &index in issued.iter().rev().step_by(3) {
+        map.remove(index);
+    }
+    issued.extend((300..320).map(|value| map.insert(value)));
+
+    (map, issued)
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn dense_and_sparse_maps_load_what_the_other_saved() {
+    type Dense = DenseSlotMap<u32, TestTag>;
+    type Sparse = SparseSlotMap<u32, TestTag>;
+
+    let (mut dense, issued) = map_with_free_slots::<Dense>();
+    let (sparse, issued_by_sparse) = map_with_free_slots::<Sparse>();
+    assert_eq!(issued, issued_by_sparse);
+    // the removals changed the order of the dense map
+    assert!(!dense.iter_with_index().eq(sparse.iter_with_index()));
+
+    let saved_dense = serde_json::to_string(&dense).unwrap();
+    let saved_sparse = serde_json::to_string(&sparse).unwrap();
+    let mut sparse_from_dense: Sparse = serde_json::from_str(&saved_dense).unwrap();
+    let mut dense_from_sparse: Dense = serde_json::from_str(&saved_sparse).unwrap();
+
+    // every index refers to the same object or to nothing, whichever map it is used with
+    for &index in &issued {
+        assert_eq!(sparse_from_dense.get(index), dense.get(index));
+        assert_eq!(dense_from_sparse.get(index), dense.get(index));
+    }
+    // a sparse map iterates in slot order, and a dense map in the order of the saved objects
+    assert!(
+        sparse_from_dense
+            .iter_with_index()
+            .eq(sparse.iter_with_index())
+    );
+    assert!(
+        dense_from_sparse
+            .iter_with_index()
+            .eq(sparse.iter_with_index())
+    );
+    assert_eq!(
+        serde_json::to_string(&sparse_from_dense).unwrap(),
+        saved_sparse
+    );
+    assert_eq!(
+        serde_json::to_string(&dense_from_sparse).unwrap(),
+        saved_sparse
+    );
+
+    // the free slots are reused in the same order, with the same versions
+    for value in 0..100 {
+        let index = dense.insert(value);
+        assert_eq!(sparse_from_dense.insert(value), index);
+        assert_eq!(dense_from_sparse.insert(value), index);
+    }
+}
